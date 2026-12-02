@@ -55,7 +55,7 @@ beforeEach(async () => {
 	database.exec(`
 		CREATE TABLE message (guid TEXT, text TEXT, attributedBody BLOB, is_from_me INTEGER DEFAULT 0,
 			associated_message_type INTEGER DEFAULT 0, service TEXT DEFAULT 'iMessage',
-			thread_originator_guid TEXT, handle_id INTEGER DEFAULT 1);
+			thread_originator_guid TEXT, handle_id INTEGER DEFAULT 1, date INTEGER DEFAULT 0);
 		CREATE TABLE handle (id TEXT);
 		CREATE TABLE chat (guid TEXT, display_name TEXT);
 		CREATE TABLE chat_message_join (message_id INTEGER, chat_id INTEGER);
@@ -919,13 +919,28 @@ it("does not advance its local cursor when admission or cursor persistence fails
 		]);
 		await watcher.poll();
 		expect(accept).toHaveBeenCalledTimes(3);
+		// A row read before Messages links its chat, or with no body yet, is skipped with a log line.
+		database.prepare("INSERT INTO message(guid,text) VALUES (?,?)").run("unlinked-guid", "early");
+		insert("empty-guid", null);
+		await watcher.poll();
+		expect(accept).toHaveBeenCalledTimes(3);
+		expect(console.warn).toHaveBeenCalledWith(
+			expect.any(String),
+			"Messages row skipped",
+			expect.objectContaining({ reason: "no-chat", guid: "unlinked-guid", textChars: 5, chat: null }),
+		);
+		expect(console.warn).toHaveBeenCalledWith(
+			expect.any(String),
+			"Messages row skipped",
+			expect.objectContaining({ reason: "no-content", guid: "empty-guid", attachmentRows: 0 }),
+		);
 	} finally {
 		const stopping = watcher.stop();
 		expect(watcher.stop()).toBe(stopping);
 		await stopping;
 	}
 	expect(() =>
-		createWatcher({ dbPath: options.dbPath, cursor: rowid + 1, accept, saveCursor, onError }),
+		createWatcher({ dbPath: options.dbPath, cursor: rowid + 3, accept, saveCursor, onError }),
 	).toThrow("reconcile");
 	// The fixture remains readable; all failed-open SQLite handles have been closed.
 	expect((await readFile(options.dbPath)).length).toBeGreaterThan(0);

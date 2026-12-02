@@ -25,6 +25,7 @@ type Row = {
 	replyGuid: string | null;
 	isFromMe: number;
 	reaction: number | null;
+	date: number | null;
 };
 export const defaultDatabasePath = join(homedir(), "Library", "Messages", "chat.db");
 
@@ -79,7 +80,7 @@ export function createWatcher(options: {
 	async function readPage() {
 		const rows = db
 			.prepare(`SELECT m.ROWID AS rowid,m.guid,m.text,m.attributedBody,
-			m.is_from_me AS isFromMe,m.associated_message_type AS reaction,m.service,
+			m.is_from_me AS isFromMe,m.associated_message_type AS reaction,m.service,m.date,
 			m.thread_originator_guid AS replyGuid,h.id AS sender,c.guid AS chatGuid,c.display_name AS groupName
 			FROM message m LEFT JOIN handle h ON h.ROWID=m.handle_id
 			LEFT JOIN chat_message_join j ON j.message_id=m.ROWID LEFT JOIN chat c ON c.ROWID=j.chat_id
@@ -87,13 +88,12 @@ export function createWatcher(options: {
 			.all(cursor) as Row[];
 		for (const row of rows) {
 			if (stopped) break;
-			if (!row.isFromMe && !row.reaction && row.chatGuid) {
-				const attachments = (
-					db
-						.prepare(`SELECT a.filename FROM attachment a
+			if (!row.isFromMe && !row.reaction) {
+				const attachmentRows = db
+					.prepare(`SELECT a.filename FROM attachment a
 					JOIN message_attachment_join j ON j.attachment_id=a.ROWID WHERE j.message_id=?`)
-						.all(row.rowid) as { filename: string | null }[]
-				).flatMap(({ filename }) =>
+					.all(row.rowid) as { filename: string | null }[];
+				const attachments = attachmentRows.flatMap(({ filename }) =>
 					// Link-preview and iMessage app payload plists carry nothing a model can read; the text already
 					// holds the URL. Messages may record one in a transient transcoder directory and delete the
 					// file, so archiving it would hold this row forever.
@@ -107,7 +107,26 @@ export function createWatcher(options: {
 							| undefined)
 					: undefined;
 				const text = resolveMessageText(row);
-				if (text || attachments.length)
+				// Messages may write a row before its chat link, body or attachments; these fields tell
+				// such a read apart from a genuinely empty row when a message goes unanswered.
+				const details = {
+					rowid: row.rowid,
+					guid: row.guid,
+					chat: row.chatGuid,
+					textChars: text.length,
+					attributedBodyBytes: row.attributedBody?.length ?? 0,
+					attachmentRows: attachmentRows.length,
+					attachments: attachments.length,
+					// Messages stores nanoseconds since 2001-01-01; zero or missing means unknown.
+					ageMs: row.date ? Date.now() - (row.date / 1e6 + 978_307_200_000) : null,
+				};
+				if (!row.chatGuid || (!text && !attachments.length))
+					console.warn(new Date().toISOString(), "Messages row skipped", {
+						reason: row.chatGuid ? "no-content" : "no-chat",
+						...details,
+					});
+				else {
+					console.log(new Date().toISOString(), "Messages row accepted", details);
 					await options.accept({
 						rowid: row.rowid,
 						guid: row.guid,
@@ -119,6 +138,7 @@ export function createWatcher(options: {
 						replyTo: reply ? resolveMessageText(reply) : null,
 						attachments,
 					});
+				}
 			}
 			await options.saveCursor(row.rowid);
 			cursor = row.rowid;
