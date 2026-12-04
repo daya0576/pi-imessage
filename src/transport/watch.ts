@@ -26,7 +26,9 @@ type Row = {
 	isFromMe: number;
 	reaction: number | null;
 	date: number | null;
+	hasAttachments: number | null;
 };
+const INCOMPLETE_GRACE_MS = 20_000;
 export const defaultDatabasePath = join(homedir(), "Library", "Messages", "chat.db");
 
 export function resolveMessageText(row: { text: string | null; attributedBody: Buffer | null }): string {
@@ -77,10 +79,12 @@ export function createWatcher(options: {
 	let closing: Promise<void> | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let pending: Promise<void> | undefined;
+	let deferred: { rowid: number; since: number } | undefined;
 	async function readPage() {
 		const rows = db
 			.prepare(`SELECT m.ROWID AS rowid,m.guid,m.text,m.attributedBody,
 			m.is_from_me AS isFromMe,m.associated_message_type AS reaction,m.service,m.date,
+			m.cache_has_attachments AS hasAttachments,
 			m.thread_originator_guid AS replyGuid,h.id AS sender,c.guid AS chatGuid,c.display_name AS groupName
 			FROM message m LEFT JOIN handle h ON h.ROWID=m.handle_id
 			LEFT JOIN chat_message_join j ON j.message_id=m.ROWID LEFT JOIN chat c ON c.ROWID=j.chat_id
@@ -107,8 +111,9 @@ export function createWatcher(options: {
 							| undefined)
 					: undefined;
 				const text = resolveMessageText(row);
-				// Messages may write a row before its chat link, body or attachments; these fields tell
-				// such a read apart from a genuinely empty row when a message goes unanswered.
+				const now = Date.now();
+				// Messages may commit a message row before chat_message_join, body or attachment joins; hold
+				// the cursor briefly so the next poll can pick up the finished row, then skip on timeout.
 				const details = {
 					rowid: row.rowid,
 					guid: row.guid,
@@ -118,15 +123,36 @@ export function createWatcher(options: {
 					attachmentRows: attachmentRows.length,
 					attachments: attachments.length,
 					// Messages stores nanoseconds since 2001-01-01; zero or missing means unknown.
-					ageMs: row.date ? Date.now() - (row.date / 1e6 + 978_307_200_000) : null,
+					ageMs: row.date ? now - (row.date / 1e6 + 978_307_200_000) : null,
 				};
-				if (!row.chatGuid || (!text && !attachments.length))
-					console.warn(new Date().toISOString(), "Messages row skipped", {
+				const missingContent = !text && !attachments.length;
+				const missingAttachments = Boolean(row.hasAttachments) && attachmentRows.length === 0;
+				const incompleteReason = !row.chatGuid
+					? "no-chat"
+					: missingContent
+						? "no-content"
+						: missingAttachments
+							? "no-attachments"
+							: null;
+				const waitedMs = deferred?.rowid === row.rowid ? now - deferred.since : undefined;
+				if (incompleteReason && (waitedMs === undefined || waitedMs < INCOMPLETE_GRACE_MS)) {
+					if (waitedMs === undefined) {
+						deferred = { rowid: row.rowid, since: now };
+						console.log(new Date(now).toISOString(), "Messages row deferred", {
+							reason: incompleteReason,
+							...details,
+						});
+					}
+					break;
+				}
+				const logDetails = waitedMs !== undefined ? { ...details, waitedMs } : details;
+				if (!row.chatGuid || missingContent)
+					console.warn(new Date(now).toISOString(), "Messages row skipped", {
 						reason: row.chatGuid ? "no-content" : "no-chat",
-						...details,
+						...logDetails,
 					});
 				else {
-					console.log(new Date().toISOString(), "Messages row accepted", details);
+					console.log(new Date(now).toISOString(), "Messages row accepted", logDetails);
 					await options.accept({
 						rowid: row.rowid,
 						guid: row.guid,
@@ -142,6 +168,7 @@ export function createWatcher(options: {
 			}
 			await options.saveCursor(row.rowid);
 			cursor = row.rowid;
+			if (deferred?.rowid === row.rowid) deferred = undefined;
 		}
 	}
 	function poll() {
