@@ -55,7 +55,8 @@ beforeEach(async () => {
 	database.exec(`
 		CREATE TABLE message (guid TEXT, text TEXT, attributedBody BLOB, is_from_me INTEGER DEFAULT 0,
 			associated_message_type INTEGER DEFAULT 0, service TEXT DEFAULT 'iMessage',
-			thread_originator_guid TEXT, handle_id INTEGER DEFAULT 1);
+			thread_originator_guid TEXT, handle_id INTEGER DEFAULT 1, date INTEGER DEFAULT 0,
+			cache_has_attachments INTEGER DEFAULT 0);
 		CREATE TABLE handle (id TEXT);
 		CREATE TABLE chat (guid TEXT, display_name TEXT);
 		CREATE TABLE chat_message_join (message_id INTEGER, chat_id INTEGER);
@@ -143,7 +144,7 @@ it("automatically routes DM, group and SMS, archives attachments and logs disabl
 	database.prepare("UPDATE message SET is_from_me=1 WHERE ROWID=?").run(own);
 	const reaction = insert("reaction", "do not answer a reaction");
 	database.prepare("UPDATE message SET associated_message_type=2000 WHERE ROWID=?").run(reaction);
-	const last = insert("empty", "");
+	insert("empty", "");
 	// Concurrent full-suite JSONL/fsync work can exceed the default one-second wait.
 	await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3), { timeout: 5000 });
 	await service.poll();
@@ -171,7 +172,8 @@ it("automatically routes DM, group and SMS, archives attachments and logs disabl
 	const entries = await conversation?.entries({}, 100, undefined, BACKGROUND_CONTEXT);
 	expect(JSON.stringify(entries)).toContain("logged only");
 	expect(faux.state.callCount).toBe(3);
-	expect((await service.harness.snapshot(WatchCursor, BACKGROUND_CONTEXT))?.rowid).toBe(last);
+	// The trailing empty row stays deferred during the grace window rather than advancing the cursor at once.
+	expect((await service.harness.snapshot(WatchCursor, BACKGROUND_CONTEXT))?.rowid).toBe(reaction);
 	expect(onError).not.toHaveBeenCalled();
 	expect(intervals.mock.calls.some(([, duration]) => duration === 6 * 60 * 60 * 1000)).toBe(false);
 	// The host defines no schedule of its own.
@@ -897,7 +899,7 @@ it("releases ownership on watcher failure and joins an in-flight automatic send 
 it("does not advance its local cursor when admission or cursor persistence fails", async () => {
 	const rowid = insert("stable-guid", "hello");
 	const accept = vi
-		.fn<(message: { guid: string }) => Promise<void>>()
+		.fn<(message: { guid: string; attachments: string[] }) => Promise<void>>()
 		.mockRejectedValueOnce(new Error("admission failed"))
 		.mockResolvedValue(undefined);
 	const saveCursor = vi
@@ -905,6 +907,7 @@ it("does not advance its local cursor when admission or cursor persistence fails
 		.mockRejectedValueOnce(new Error("cursor failed"))
 		.mockResolvedValue(undefined);
 	const watcher = createWatcher({ dbPath: options.dbPath, cursor: 0, accept, saveCursor, onError });
+	let lastRowid = rowid;
 	try {
 		await expect(watcher.poll()).rejects.toThrow("admission failed");
 		expect(saveCursor).not.toHaveBeenCalled();
@@ -919,13 +922,97 @@ it("does not advance its local cursor when admission or cursor persistence fails
 		]);
 		await watcher.poll();
 		expect(accept).toHaveBeenCalledTimes(3);
+
+		// A row read before Messages commits its chat or attachment join is held briefly and accepted once complete.
+		let now = 1_700_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const lateChatRowid = Number(
+			database.prepare("INSERT INTO message(guid,text) VALUES (?,?)").run("late-chat-guid", "early")
+				.lastInsertRowid,
+		);
+		await watcher.poll();
+		expect(watcher.cursor).toBe(rowid);
+		expect(accept).toHaveBeenCalledTimes(3);
+		expect(console.log).toHaveBeenCalledWith(
+			expect.any(String),
+			"Messages row deferred",
+			expect.objectContaining({ reason: "no-chat", guid: "late-chat-guid", chat: null }),
+		);
+		now += 3_000;
+		await watcher.poll();
+		expect(watcher.cursor).toBe(rowid);
+		database.prepare("INSERT INTO chat_message_join VALUES (?,?)").run(lateChatRowid, 1);
+		now += 1_000;
+		await watcher.poll();
+		expect(watcher.cursor).toBe(lateChatRowid);
+		expect(accept).toHaveBeenLastCalledWith(expect.objectContaining({ guid: "late-chat-guid" }));
+		expect(console.log).toHaveBeenCalledWith(
+			expect.any(String),
+			"Messages row accepted",
+			expect.objectContaining({ guid: "late-chat-guid", waitedMs: 4_000 }),
+		);
+
+		const lateAttachmentRowid = Number(
+			database
+				.prepare("INSERT INTO message(guid,text,cache_has_attachments) VALUES (?,?,1)")
+				.run("late-att-guid", "with photo").lastInsertRowid,
+		);
+		database.prepare("INSERT INTO chat_message_join VALUES (?,?)").run(lateAttachmentRowid, 1);
+		await watcher.poll();
+		expect(watcher.cursor).toBe(lateChatRowid);
+		const attachmentId = Number(
+			database.prepare("INSERT INTO attachment(filename) VALUES (?)").run("/tmp/late.jpg").lastInsertRowid,
+		);
+		database
+			.prepare("INSERT INTO message_attachment_join VALUES (?,?)")
+			.run(lateAttachmentRowid, attachmentId);
+		now += 2_000;
+		await watcher.poll();
+		expect(watcher.cursor).toBe(lateAttachmentRowid);
+		expect(accept).toHaveBeenLastCalledWith(
+			expect.objectContaining({ guid: "late-att-guid", attachments: ["/tmp/late.jpg"] }),
+		);
+
+		// Permanently unlinked or empty rows time out and skip so later messages are never stranded.
+		database.prepare("INSERT INTO message(guid,text) VALUES (?,?)").run("unlinked-guid", "orphan");
+		insert("empty-guid", null);
+		lastRowid = insert("after-empty-guid", "still works");
+		await watcher.poll();
+		expect(watcher.cursor).toBe(lateAttachmentRowid);
+		now += 20_000;
+		await watcher.poll();
+		expect(console.warn).toHaveBeenCalledWith(
+			expect.any(String),
+			"Messages row skipped",
+			expect.objectContaining({
+				reason: "no-chat",
+				guid: "unlinked-guid",
+				textChars: 6,
+				chat: null,
+				waitedMs: 20_000,
+			}),
+		);
+		now += 20_000;
+		await watcher.poll();
+		expect(console.warn).toHaveBeenCalledWith(
+			expect.any(String),
+			"Messages row skipped",
+			expect.objectContaining({
+				reason: "no-content",
+				guid: "empty-guid",
+				attachmentRows: 0,
+				waitedMs: 20_000,
+			}),
+		);
+		expect(watcher.cursor).toBe(lastRowid);
+		expect(accept).toHaveBeenLastCalledWith(expect.objectContaining({ guid: "after-empty-guid" }));
 	} finally {
 		const stopping = watcher.stop();
 		expect(watcher.stop()).toBe(stopping);
 		await stopping;
 	}
 	expect(() =>
-		createWatcher({ dbPath: options.dbPath, cursor: rowid + 1, accept, saveCursor, onError }),
+		createWatcher({ dbPath: options.dbPath, cursor: lastRowid + 1, accept, saveCursor, onError }),
 	).toThrow("reconcile");
 	// The fixture remains readable; all failed-open SQLite handles have been closed.
 	expect((await readFile(options.dbPath)).length).toBeGreaterThan(0);
