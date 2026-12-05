@@ -453,11 +453,12 @@ it("records immediate tool sends in chat and serves state without scheduling ent
 		}
 		expect((await fetch(`${base}/assets/unknown.js`)).status).toBe(404);
 		expect(faux.state.callCount).toBe(3);
-		const checkHealthContext = (context: { messages: { role: string; toolsAdded?: unknown[] }[] }) => {
-			const tools = context.messages
-				.filter((message) => message.role === "system")
-				.flatMap((message) => message.toolsAdded ?? []);
-			expect(tools).toEqual([]);
+		const checkHealthContext = (context: {
+			messages: { role: string; sections?: Record<string, string | null>; toolsAdded?: unknown[] }[];
+		}) => {
+			const system = context.messages.filter((message) => message.role === "system");
+			expect(system.flatMap((message) => message.toolsAdded ?? [])).toEqual([]);
+			expect(system.flatMap((message) => Object.keys(message.sections ?? {}))).toEqual(["instructions"]);
 			expect(context.messages.filter((message) => message.role === "user")).toHaveLength(1);
 			return fauxAssistantMessage("OK");
 		};
