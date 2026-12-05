@@ -180,6 +180,7 @@ export async function runCommand(options: {
 			// The run task belongs to the chat conversation, so this abort stops it too.
 			await conversation.abort(BACKGROUND_CONTEXT);
 			await options.closeBrowsers?.(conversation.id);
+			await conversation.configure({ modelTools: null }, BACKGROUND_CONTEXT);
 			await conversation.reset(undefined, BACKGROUND_CONTEXT);
 			return { reply: await status(false) };
 		case "/status":

@@ -5,6 +5,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { expect, it, vi } from "vitest";
+import { Chats } from "../src/agent/chats.ts";
 import { loadWorkspaceExtensions } from "../src/extensions/workspace.ts";
 import { startService } from "../src/main.ts";
 
@@ -203,6 +204,16 @@ module.exports = async ({ workingDir, config, Type, defineExtension, defineTool,
 		await (await agent.submit({ chatGuid: "first", guid: "after-remove", text: "Check removed tool" })).wait(
 			BACKGROUND_CONTEXT,
 		);
+		await agent.command({ chatGuid: "first", guid: "reset-loaded-tools", text: "/new" });
+		const firstChat = (await agent.harness.snapshot(Chats, BACKGROUND_CONTEXT))?.items.find(
+			(item) => item.chatGuid === "first",
+		);
+		if (!firstChat) throw new Error("Missing first chat");
+		const resetAgent = await (
+			await agent.harness.conversation(firstChat.conversationId, BACKGROUND_CONTEXT)
+		)?.agent(BACKGROUND_CONTEXT);
+		expect(resetAgent?.tools.map((tool) => tool.name)).not.toContain("get_search_results");
+		expect(resetAgent?.tools.map((tool) => tool.name)).not.toContain("reload_extensions");
 	} finally {
 		await agent?.close();
 		vi.restoreAllMocks();
