@@ -1,4 +1,4 @@
-import { type ConversationId, defineExtension, defineTool, section } from "@earendil-works/pi-durable";
+import { type ConversationId, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
 
 export function messageExtension(messaging: {
@@ -7,13 +7,6 @@ export function messageExtension(messaging: {
 }) {
 	return defineExtension({
 		name: "messaging",
-		sections: [
-			section(
-				"messaging",
-				() =>
-					"Use send_message for files or extra messages; your final answer is sent automatically. Apply workspace extension changes with reload_extensions.",
-			),
-		],
 		tools: [
 			defineTool({
 				name: "send_message",

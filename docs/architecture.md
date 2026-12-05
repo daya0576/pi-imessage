@@ -59,8 +59,8 @@ is deferred and loaded on demand with Durable's `tool_search`, the same in every
 conversation. The core includes Durable's `codemode` (`extensions/codemode.ts`):
 the model writes a script that calls the conversation's tools in a QuickJS
 sandbox and only the script's output enters the context; `models.*` is off, so
-scripts cannot start model calls, and the prompt section lists callable tools
-within a small token budget.
+scripts cannot start model calls, and the prompt section summarizes how scripts
+call offered and deferred tools without repeating offered tool schemas.
 
 `/run <duration>` (ADR 0008) treats the duration as time to use: after the
 stated task is done the run keeps verifying and improving within its scope
