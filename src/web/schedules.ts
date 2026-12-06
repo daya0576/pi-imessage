@@ -135,6 +135,7 @@ export async function readSchedules(harness: Harness) {
 			rows.push({
 				id: schedule.id,
 				name: schedule.name,
+				...(schedule.description ? { description: schedule.description } : {}),
 				kind: schedule.kind,
 				time: schedule.time,
 				intervalMs: schedule.intervalMs,

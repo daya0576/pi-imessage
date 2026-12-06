@@ -106,7 +106,7 @@ module.exports = ({ config, defineDoc, defineTask, defineExtension, ScheduledOut
  }, async abort(record, runtime, context) { await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context); } });
  const first = task("fixture.first"), second = task("fixture.second");
  return { ...defineExtension({ name: "fixture", tasks: [first, second] }), schedules: [
-  ...(config.time ? [{ id: "fixture-daily", name: "Daily fixture", kind: "digest", time: config.time, chatGuid: config.chatGuid, task: first.definition.name }] : []),
+  ...(config.time ? [{ id: "fixture-daily", name: "Daily fixture", description: "Daily fixture description", kind: "digest", time: config.time, chatGuid: config.chatGuid, task: first.definition.name }] : []),
   ...(config.intervalMs ? [{ id: "fixture-interval", name: "Interval fixture", kind: "watch", intervalMs: config.intervalMs, task: second.definition.name, async initialize() { if (config.invalid) throw new Error("fixture initializer failed"); } }] : []),
   ...(config.maintenanceMs ? [{ id: "fixture-maintenance", name: "Maintenance fixture", kind: "maintenance", intervalMs: config.maintenanceMs, task: first.definition.name }] : [])
  ] };
@@ -223,6 +223,7 @@ module.exports = ({ config, defineDoc, defineTask, defineExtension, ScheduledOut
 		await agent.deliver();
 		expect(send.mock.calls).toEqual([["fixture-chat", "v1"]]);
 		let view = await readSchedules(agent.harness);
+		expect(view.jobs.find((job) => job.id === daily.id)?.description).toBe("Daily fixture description");
 		expect(view.jobs.find((job) => job.id === daily.id)?.runs[0].delivery).toBe("sent");
 
 		// An interrupted receipt is not replayed, even when its outbox item remains.

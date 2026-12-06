@@ -588,6 +588,7 @@ function groupScheduledRows(rawJobs) {
 		const existing = key ? bySlotKey.get(key) : undefined;
 		if (existing) {
 			existing.name = baseName || existing.name;
+			if (!existing.description && job.description) existing.description = job.description;
 			existing.times.push(job.time);
 			existing.tokens += job.tokens || 0;
 			if (typeof job.nextAt === "number" && (existing.nextAt === undefined || job.nextAt < existing.nextAt))
@@ -640,8 +641,9 @@ function renderScheduled() {
 		if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k tok`;
 		return `${count} tok`;
 	}
-	function historySection(runs, requests, defaultConversationId, timezone) {
+	function historySection(runs, requests, description, defaultConversationId, timezone) {
 		const body = element("div", undefined, "card-content");
+		if (description) body.append(element("p", description, "muted"));
 		if (requests?.length) {
 			const pending = element(
 				"p",
@@ -759,6 +761,7 @@ function renderScheduled() {
 				? `${cadence} (${job.requests.length} one-off) / Next: ${time(job.nextAt, job.timezone)}`
 				: `${cadence} / Next: ${time(job.nextAt, job.timezone)}`;
 			const summary = element("summary", undefined, "schedule-summary");
+			if (job.description) summary.title = job.description;
 			summary.append(
 				element("span", job.name, "schedule-name"),
 				element("span", formatTokens(job.tokens), "schedule-tokens"),
@@ -766,7 +769,10 @@ function renderScheduled() {
 				element("span", `Last: ${lastRun}`, "schedule-last"),
 				element("span", status, "schedule-status"),
 			);
-			details.append(summary, historySection(job.runs || [], job.requests, job.conversationId, job.timezone));
+			details.append(
+				summary,
+				historySection(job.runs || [], job.requests, job.description, job.conversationId, job.timezone),
+			);
 			section.append(details);
 		}
 		view.append(section);
