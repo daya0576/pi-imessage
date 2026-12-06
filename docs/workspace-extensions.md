@@ -9,7 +9,9 @@ directories with their configuration. The
 an optional workspace summary into the prompt.
 
 Tools without `replay` rerun after an interruption. Declare
-`replay: "unsafe"` for an effect that must not repeat.
+`replay: "unsafe"` for an effect that must not repeat. Workspace tools are
+deferred for `tool_search` by default; list a tool name in `settings.json`
+`offeredTools` to offer it upfront on every turn.
 
 ## Factory and reload
 

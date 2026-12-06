@@ -28,6 +28,9 @@ module.exports = async ({ workingDir, config, Type, defineExtension, defineTool,
   return defineExtension({ name: "personal-fixture", sections: [section("personal_fixture", () => value)], tools: [defineTool({
     name: "personal_echo", description: "Domain-neutral fixture", parameters: Type.Object({ text: Type.String() }), replay: "safe",
     async execute(args) { return { output: [{ type: "text", text: value + ":" + args.text }] }; }
+  }), defineTool({
+    name: "personal_upfront", description: "Upfront fixture", parameters: Type.Object({}), replay: "safe",
+    async execute() { return { output: [{ type: "text", text: "upfront" }] }; }
   })], hooks: [hook(GenerationTask, { beforeRequest: (request) => ({ messages: request.messages.map((message) =>
     message.role === "user" && typeof message.content === "string" ? { ...message, content: message.content + " [trailer " + config.value + "]" } : message) }) })] });
 };
@@ -37,6 +40,7 @@ module.exports = async ({ workingDir, config, Type, defineExtension, defineTool,
 			join(directory, "settings.json"),
 			JSON.stringify({
 				chatAllowlist: { whitelist: ["*"], blacklist: [] },
+				offeredTools: ["personal_upfront"],
 			}),
 		);
 		vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -190,6 +194,15 @@ module.exports = async ({ workingDir, config, Type, defineExtension, defineTool,
 		await writeFile(join(duplicate, "config.json"), "{}");
 		await expect(loadWorkspaceExtensions(directory)).rejects.toThrow("Duplicate");
 		await rm(duplicate, { recursive: true });
+		const loadedChat = (await agent.harness.snapshot(Chats, BACKGROUND_CONTEXT))?.items.find(
+			(item) => item.chatGuid === "first",
+		);
+		const loadedAgent = loadedChat
+			? await (await agent.harness.conversation(loadedChat.conversationId, BACKGROUND_CONTEXT))?.agent(
+					BACKGROUND_CONTEXT,
+				)
+			: undefined;
+		expect(loadedAgent?.tools.map((tool) => tool.name)).toContain("personal_upfront");
 		await rm(modules, { recursive: true });
 		await agent.command({ chatGuid: "first", guid: "remove-personal", text: "/reload" });
 		faux.setResponses([

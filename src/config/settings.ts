@@ -9,6 +9,8 @@ export type Settings = {
 	interimMessages: boolean;
 	/** Skill names left out of the prompt catalog; their files stay readable. */
 	hiddenSkills: string[];
+	/** Additional tool names offered upfront instead of waiting for tool_search. */
+	offeredTools: string[];
 	/** No fallback or priority tier is selected unless explicitly configured. */
 	modelPolicy: {
 		fallback?: { provider: string; modelId: string };
@@ -54,6 +56,9 @@ export async function readSettings(workingDir: string): Promise<Settings> {
 		interimMessages: raw.interimMessages !== false,
 		hiddenSkills: Array.isArray(raw.hiddenSkills)
 			? raw.hiddenSkills.filter((name): name is string => typeof name === "string")
+			: [],
+		offeredTools: Array.isArray(raw.offeredTools)
+			? raw.offeredTools.filter((name): name is string => typeof name === "string")
 			: [],
 		chatAllowlist: {
 			whitelist: Array.isArray(allowlist?.whitelist)

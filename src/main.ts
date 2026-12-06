@@ -54,12 +54,14 @@ const OFFERED_TOOLS = new Set([
 	"codemode",
 ]);
 
-function deferRare<T extends Extension>(extension: T): T {
+function deferRare<T extends Extension>(extension: T, extraOffered: ReadonlySet<string>): T {
 	if (!extension.tools) return extension;
 	return {
 		...extension,
 		tools: extension.tools.map((tool) =>
-			OFFERED_TOOLS.has(tool.name) ? tool : { ...tool, deferred: true as const },
+			OFFERED_TOOLS.has(tool.name) || extraOffered.has(tool.name)
+				? tool
+				: { ...tool, deferred: true as const },
 		),
 	};
 }
@@ -99,6 +101,8 @@ export async function startService(
 	if (!runtime.models.getModel(defaults.model.provider, defaults.model.modelId))
 		throw new Error(`Model is unavailable: ${defaults.model.provider}/${defaults.model.modelId}`);
 	async function loadExtensions(): Promise<WorkspaceExtension[]> {
+		const extraOffered = new Set((await readSettings(options.workingDir)).offeredTools);
+		const defer = <T extends Extension>(extension: T) => deferRare(extension, extraOffered);
 		const extensions = [
 			await loadPrompt(options.workingDir, options.agentDir),
 			...(!options.extensions
@@ -129,8 +133,8 @@ export async function startService(
 						codemode.extension,
 						Subagent,
 						workspaceExtension(reload),
-					].map(deferRare)),
-			...(await loadWorkspaceExtensions(options.workingDir)).map(deferRare),
+					].map(defer)),
+			...(await loadWorkspaceExtensions(options.workingDir)).map(defer),
 		];
 		validateSchedules(extensions);
 		const names = new Set<string>();
