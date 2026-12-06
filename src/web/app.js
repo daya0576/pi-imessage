@@ -12,6 +12,7 @@ let chats = [];
 let memoryQuery = { q: "", namespace: "", kind: "", status: "active", page: 1 };
 let memoryTab = new URLSearchParams(location.search).get("tab");
 if (memoryTab !== "agents" && memoryTab !== "prompt") memoryTab = "records";
+let scheduleKind = new URLSearchParams(location.search).get("kind") || "";
 let refreshing = false;
 
 document.body.classList.add(`page-${page.slice(1)}`);
@@ -574,28 +575,108 @@ function renderLogs() {
 	});
 }
 
+const SCHEDULE_KINDS = [
+	["once", "One-off & temporary"],
+	["watch", "Ongoing watches"],
+	["digest", "Reports & reminders"],
+	["maintenance", "System & maintenance"],
+];
+
+function scheduleKindLabel(kind) {
+	const found = SCHEDULE_KINDS.find(([id]) => id === kind);
+	if (found) return found[1];
+	const label = String(kind || "custom");
+	return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+function groupScheduledRows(rawJobs) {
+	const merged = [];
+	const bySlotKey = new Map();
+	for (const job of rawJobs) {
+		const baseName = job.time !== undefined ? String(job.name || "").replace(/\s+\d{2}:\d{2}$/, "") : "";
+		const key =
+			job.time !== undefined && job.extension && job.execution
+				? `${job.kind || "custom"}:${job.extension}:${job.execution}:${baseName}`
+				: "";
+		const runs = (job.runs || []).map((run) => ({ ...run, conversationId: job.conversationId }));
+		const existing = key ? bySlotKey.get(key) : undefined;
+		if (existing) {
+			existing.name = baseName || existing.name;
+			existing.times.push(job.time);
+			existing.tokens += job.tokens || 0;
+			if (typeof job.nextAt === "number" && (existing.nextAt === undefined || job.nextAt < existing.nextAt))
+				existing.nextAt = job.nextAt;
+			if (["aborted", "faulted", "failed", "missing"].includes(job.status)) existing.status = job.status;
+			existing.runs.push(...runs);
+			existing.requests.push(...(job.requests || []));
+			continue;
+		}
+		const entry = {
+			...job,
+			times: job.time !== undefined ? [job.time] : [],
+			tokens: job.tokens || 0,
+			runs,
+			requests: [...(job.requests || [])],
+		};
+		if (key) bySlotKey.set(key, entry);
+		merged.push(entry);
+	}
+	for (const item of merged) {
+		item.times.sort();
+		item.runs.sort((a, b) => b.id - a.id);
+		item.runs = item.runs.slice(0, 10);
+		item.requests.sort((a, b) => a.at - b.at);
+		if (item.requests.length && (item.nextAt === undefined || item.requests[0].at < item.nextAt))
+			item.nextAt = item.requests[0].at;
+	}
+	return merged;
+}
+
 function renderScheduled() {
 	document.querySelector(".native-state")?.remove();
+	toolbar.replaceChildren();
 	view.replaceChildren();
 	function time(timestamp, timezone) {
 		return typeof timestamp === "number"
 			? new Date(timestamp).toLocaleString("sv-SE", { timeZone: timezone })
 			: "-";
 	}
-	function history(runs, conversationId, timezone) {
+	function formatInterval(ms) {
+		if (typeof ms !== "number" || ms <= 0) return "-";
+		if (ms % 3600000 === 0) return `every ${ms / 3600000}h`;
+		if (ms % 60000 === 0) return `every ${ms / 60000}m`;
+		if (ms % 1000 === 0) return `every ${ms / 1000}s`;
+		return `every ${ms}ms`;
+	}
+	function formatTokens(count) {
+		if (typeof count !== "number" || count <= 0) return "0 tok";
+		if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M tok`;
+		if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k tok`;
+		return `${count} tok`;
+	}
+	function historySection(runs, requests, defaultConversationId, timezone) {
 		const body = element("div", undefined, "card-content");
+		if (requests?.length) {
+			const pending = element(
+				"p",
+				`Pending one-off: ${requests.map((item) => `${item.id} @ ${time(item.at, timezone)}`).join(" · ")}`,
+				"muted",
+			);
+			body.append(pending);
+		}
 		const table = element("table", undefined, "task-table");
 		const heading = table.insertRow();
 		for (const label of ["Task", "Due", "Started", "Finished", "State / delivery", "Result"])
 			heading.append(element("th", label));
 		for (const run of runs) {
 			const row = table.insertRow();
+			const targetConversation = run.conversationId ?? defaultConversationId;
 			row
 				.insertCell()
 				.append(
 					link(
 						`${run.name || "Execution"} #${run.id}`,
-						`/tasks?conversationId=${conversationId}#tree-task-${run.id}`,
+						`/tasks?conversationId=${targetConversation}#tree-task-${run.id}`,
 					),
 				);
 			for (const value of [
@@ -611,42 +692,105 @@ function renderScheduled() {
 		if (!runs.length) body.append(element("p", "No executions yet.", "empty"));
 		return body;
 	}
-	function formatTokens(count) {
-		if (typeof count !== "number" || count <= 0) return "0 tok";
-		if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M tok`;
-		if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k tok`;
-		return `${count} tok`;
+	const jobs = groupScheduledRows(data.jobs || []);
+	if (!jobs.length) {
+		view.append(element("p", "No scheduled tasks.", "empty"));
+		return;
 	}
-	const jobs = (data.jobs || [])
-		.filter((job) => job.enabled)
-		.toSorted((a, b) => (b.tokens || 0) - (a.tokens || 0));
+	const knownOrder = new Map(SCHEDULE_KINDS.map(([id], index) => [id, index]));
+	const byKind = new Map();
 	for (const job of jobs) {
-		const details = element("details", undefined, "schedule-row");
-		details.id = `schedule-history-${job.id}`;
-		const latest = job.runs?.[0];
-		const status = ["aborted", "faulted", "failed", "missing"].includes(job.status)
-			? job.status
-			: latest
-				? [latest.status, latest.delivery].filter(Boolean).join(" / ")
-				: "enabled";
-		const lastRun = latest ? time(latest.input?.startedAt, job.timezone) : "No executions yet";
-		const cadence = job.time !== undefined ? `daily ${job.time}` : `every ${job.intervalMs / 3600000}h`;
-		const summary = element("summary", undefined, "schedule-summary");
-		summary.append(
-			element("span", job.name, "schedule-name"),
-			element("span", formatTokens(job.tokens), "schedule-tokens"),
-			element(
-				"span",
-				`${cadence} / Next: ${time(job.nextAt, job.timezone)} (${job.timezone})`,
-				"schedule-next",
-			),
-			element("span", `Last: ${lastRun}`, "schedule-last"),
-			element("span", status, "schedule-status"),
-		);
-		details.append(summary, history(job.runs || [], job.conversationId, job.timezone));
-		view.append(details);
+		const kind = job.kind || "custom";
+		if (!byKind.has(kind)) byKind.set(kind, []);
+		byKind.get(kind).push(job);
 	}
-	if (!jobs.length) view.append(element("p", "No scheduled tasks.", "empty"));
+	const orderedKinds = [...byKind.keys()].sort(
+		(a, b) => (knownOrder.get(a) ?? 99) - (knownOrder.get(b) ?? 99) || a.localeCompare(b),
+	);
+	if (scheduleKind && !byKind.has(scheduleKind)) scheduleKind = "";
+	const tabs = element("nav", undefined, "memory-tabs");
+	tabs.setAttribute("aria-label", "Schedule categories");
+	for (const [id, label] of [
+		["", `All (${jobs.length})`],
+		...orderedKinds.map((kind) => [kind, `${scheduleKindLabel(kind)} (${byKind.get(kind).length})`]),
+	]) {
+		const button = element("button", label);
+		button.type = "button";
+		if (scheduleKind === id) button.setAttribute("aria-current", "page");
+		button.addEventListener("click", () => {
+			if (scheduleKind === id) return;
+			scheduleKind = id;
+			const url = new URL(location.href);
+			if (id) url.searchParams.set("kind", id);
+			else url.searchParams.delete("kind");
+			history.replaceState(null, "", url);
+			void render();
+			main.scrollTop = 0;
+		});
+		tabs.append(button);
+	}
+	toolbar.append(tabs);
+	const totalTokens = jobs.reduce((sum, job) => sum + (job.tokens || 0), 0);
+	const sampleTimezone = jobs.find((job) => job.timezone)?.timezone;
+	view.append(
+		element(
+			"p",
+			[`${jobs.length} tasks`, `${orderedKinds.length} categories`, formatTokens(totalTokens), sampleTimezone]
+				.filter(Boolean)
+				.join(" · "),
+			"muted",
+		),
+	);
+	const cadenceRank = (job) => {
+		if (job.times.length) {
+			const [hours, minutes] = job.times[0].split(":").map(Number);
+			return 1_000_000_000 + hours * 60 + minutes;
+		}
+		return job.intervalMs ?? Number.MAX_SAFE_INTEGER;
+	};
+	for (const kind of orderedKinds) {
+		if (scheduleKind && kind !== scheduleKind) continue;
+		const group = byKind
+			.get(kind)
+			.toSorted((a, b) => cadenceRank(a) - cadenceRank(b) || String(a.name).localeCompare(String(b.name)));
+		const groupTokens = group.reduce((sum, job) => sum + (job.tokens || 0), 0);
+		const section = element("section", undefined, "card schedule-group");
+		section.id = `schedule-kind-${kind}`;
+		const header = element("header", undefined, "card-header");
+		header.append(
+			element("span", scheduleKindLabel(kind)),
+			element("span", `${group.length} · ${formatTokens(groupTokens)}`, "meta"),
+		);
+		section.append(header);
+		for (const job of group) {
+			const details = element("details", undefined, "schedule-row");
+			details.id = `schedule-history-${job.id}`;
+			const latest = job.runs?.[0];
+			const status = ["aborted", "faulted", "failed", "missing"].includes(job.status)
+				? job.status
+				: latest
+					? [latest.status, latest.delivery].filter(Boolean).join(" / ")
+					: job.requests?.length
+						? `${job.requests.length} pending`
+						: "scheduled";
+			const lastRun = latest ? time(latest.input?.startedAt, job.timezone) : "No executions yet";
+			const cadence = job.times.length ? `daily ${job.times.join(", ")}` : formatInterval(job.intervalMs);
+			const nextLabel = job.requests?.length
+				? `${cadence} (${job.requests.length} one-off) / Next: ${time(job.nextAt, job.timezone)}`
+				: `${cadence} / Next: ${time(job.nextAt, job.timezone)}`;
+			const summary = element("summary", undefined, "schedule-summary");
+			summary.append(
+				element("span", job.name, "schedule-name"),
+				element("span", formatTokens(job.tokens), "schedule-tokens"),
+				element("span", nextLabel, "schedule-next"),
+				element("span", `Last: ${lastRun}`, "schedule-last"),
+				element("span", status, "schedule-status"),
+			);
+			details.append(summary, historySection(job.runs || [], job.requests, job.conversationId, job.timezone));
+			section.append(details);
+		}
+		view.append(section);
+	}
 }
 
 function renderTasks() {

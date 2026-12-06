@@ -7,7 +7,7 @@ import {
 	type UsageState,
 } from "@earendil-works/pi-durable";
 import { DirectSends } from "../agent/direct-send.ts";
-import { EXECUTION_KIND, Schedules } from "../agent/scheduling.ts";
+import { EXECUTION_KIND, RunRequests, Schedules } from "../agent/scheduling.ts";
 
 function sumUsageTokens(usage: Readonly<UsageState>): number {
 	let total = 0;
@@ -83,12 +83,14 @@ export async function readSchedules(harness: Harness) {
 			index.seeded = undefined;
 			throw error;
 		});
-	const [, schedules, sends] = await Promise.all([
+	const [, schedules, requests, sends] = await Promise.all([
 		index.seeded,
 		harness.snapshot(Schedules, BACKGROUND_CONTEXT),
+		harness.snapshot(RunRequests, BACKGROUND_CONTEXT),
 		harness.snapshot(DirectSends, BACKGROUND_CONTEXT),
 	]);
 	const items = schedules?.items ?? [];
+	const requestItems = (requests?.items ?? []).filter((item) => item.enabled);
 	const receipts = new Map((sends?.requests ?? []).map((item) => [item.requestId, item.textStatus]));
 	const jobs = await harness.commit(async (tx) => {
 		const rows = [];
@@ -97,6 +99,14 @@ export async function readSchedules(harness: Harness) {
 			const checkpoint = task?.state.checkpoint;
 			const state =
 				checkpoint && typeof checkpoint === "object" && !Array.isArray(checkpoint) ? checkpoint : undefined;
+			const pendingRequests = [];
+			for (const request of requestItems) {
+				if (request.jobId !== schedule.id) continue;
+				const requestTask = await tx.task(request.taskId);
+				if (requestTask && requestTask.state.status !== "terminal")
+					pendingRequests.push({ id: request.id, at: request.at });
+			}
+			pendingRequests.sort((a, b) => a.at - b.at);
 			// Occurrence IDs grow with admission time; the newest ten are the history shown.
 			const executions = await tx.scanTasks(
 				{ conversationId: schedule.conversationId, kind: EXECUTION_KIND, order: "descending" },
@@ -126,7 +136,6 @@ export async function readSchedules(harness: Harness) {
 				id: schedule.id,
 				name: schedule.name,
 				kind: schedule.kind,
-				enabled: schedule.enabled,
 				time: schedule.time,
 				intervalMs: schedule.intervalMs,
 				timezone: schedule.timezone,
@@ -138,6 +147,7 @@ export async function readSchedules(harness: Harness) {
 				status: task?.state.outcome?.status ?? task?.state.status ?? "missing",
 				phase: state?.phase,
 				nextAt: state?.phase === "sleep" ? state.at : undefined,
+				...(pendingRequests.length ? { requests: pendingRequests } : {}),
 				tokens: 0,
 				runs,
 			});

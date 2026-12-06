@@ -42,7 +42,7 @@ module.exports = ({ config, defineExtension, defineTask }) => {
   });
   return {
     ...defineExtension({ name: "example", tasks: [Tick] }),
-    schedules: [{ id: "example-tick", name: "Example tick", enabled: true,
+    schedules: [{ id: "example-tick", name: "Example tick", kind: "watch",
       intervalMs: 3600000, task: Tick.definition.name }]
   };
 };
@@ -70,9 +70,11 @@ native `migrate` handlers for changed saved inputs/checkpoints.
 
 ## Scheduling and delivery
 
-A schedule requires `id`, `name`, `enabled`, and a `task` name belonging to its
-extension. Choose exactly one cadence: `time: "HH:MM"` or positive `intervalMs`.
-Optional fields: `kind` (display metadata), `chatGuid` and JSON `input`.
+A schedule requires `id`, `name`, and a `task` name belonging to its extension.
+Schedules cannot be disabled; omit or remove a schedule to delete it permanently.
+Choose exactly one cadence: `time: "HH:MM"` or positive `intervalMs`.
+Optional fields: `kind` (category on `/scheduled`: `"once"`, `"watch"`, `"digest"`,
+or `"maintenance"`), `chatGuid` and JSON `input`.
 An optional `initialize(tx, conversationId)` imports business state within the
 host's atomic schedule commit. It must be replay-safe and must not send messages
 or perform external writes; use native tasks for external actions.
@@ -113,7 +115,7 @@ can instead explicitly supply its own `runRequests` declarations alongside its
 ```
 
 Apply the configuration with `reload_extensions` (or the existing `/reload`).
-The target must be an enabled schedule belonging to that extension. `at` is
+The target must be a schedule belonging to that extension. `at` is
 `"now"` or an absolute epoch-millisecond timestamp. There is no configuration
 watcher or separate CLI/HTTP execution entry point.
 
@@ -130,8 +132,9 @@ delivery receipts still apply; a trial does not force another English card.
 Regular task IDs and deadlines do not move. Historical operator runs remain
 stored, but startup `--run-scheduled` flags are no longer accepted.
 
-Removing an extension disables future schedule admission and removes its tools
-and prompt sections, not current calls or historical records. Removed task code
-is conservatively retained in memory until restart, because an old running call
-can still admit children. Restart fails explicitly if unfinished work needs
-missing task code or a missing schedule extension.
+Removing an extension or schedule removes it permanently from `/scheduled` and
+aborts its sleeping timer without interrupting any active occurrence or erasing
+historical task records. Removed task code is conservatively retained in memory
+until restart, because an old running call can still admit children. Restart
+fails explicitly if unfinished work needs missing task code or a missing
+schedule extension.

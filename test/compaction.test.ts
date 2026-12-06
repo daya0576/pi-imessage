@@ -106,9 +106,9 @@ module.exports = ({ config, defineDoc, defineTask, defineExtension, ScheduledOut
  }, async abort(record, runtime, context) { await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context); } });
  const first = task("fixture.first"), second = task("fixture.second");
  return { ...defineExtension({ name: "fixture", tasks: [first, second] }), schedules: [
-  { id: "fixture-daily", name: "Daily fixture", enabled: config.enabled !== false, time: config.time, chatGuid: config.chatGuid, task: first.definition.name },
-  ...(config.intervalMs ? [{ id: "fixture-interval", name: "Interval fixture", enabled: true, intervalMs: config.intervalMs, task: second.definition.name, async initialize() { if (config.invalid) throw new Error("fixture initializer failed"); } }] : []),
-  ...(config.maintenanceMs ? [{ id: "fixture-maintenance", name: "Maintenance fixture", enabled: true, intervalMs: config.maintenanceMs, task: first.definition.name }] : [])
+  ...(config.time ? [{ id: "fixture-daily", name: "Daily fixture", kind: "digest", time: config.time, chatGuid: config.chatGuid, task: first.definition.name }] : []),
+  ...(config.intervalMs ? [{ id: "fixture-interval", name: "Interval fixture", kind: "watch", intervalMs: config.intervalMs, task: second.definition.name, async initialize() { if (config.invalid) throw new Error("fixture initializer failed"); } }] : []),
+  ...(config.maintenanceMs ? [{ id: "fixture-maintenance", name: "Maintenance fixture", kind: "maintenance", intervalMs: config.maintenanceMs, task: first.definition.name }] : [])
  ] };
 };`;
 		await writeFile(join(fixture, "index.ts"), fixtureSource);
@@ -262,13 +262,13 @@ module.exports = ({ config, defineDoc, defineTask, defineExtension, ScheduledOut
 			"v1:fixture-daily",
 		]);
 		await agent.close();
-		// A chat-less interval job keeps a ten-run history and stays quiet.
+		// A chat-less interval job keeps a ten-run history and stays quiet; omitted schedules are removed.
 		const maintenanceMs = 6 * 3600000;
-		await writeFile(
-			join(fixture, "config.json"),
-			JSON.stringify({ time: "07:45", enabled: false, maintenanceMs }),
-		);
+		await writeFile(join(fixture, "config.json"), JSON.stringify({ maintenanceMs }));
 		agent = await startService(scheduledOptions); // First deadline: one interval after creation.
+		expect(await agent.harness.getTask(daily.taskId, BACKGROUND_CONTEXT)).toMatchObject({
+			abortRequested: true,
+		});
 		await agent.close();
 		for (let index = 0; index < 12; index++) {
 			now += maintenanceMs;
@@ -295,13 +295,8 @@ module.exports = ({ config, defineDoc, defineTask, defineExtension, ScheduledOut
 		expect(view.recent).toHaveLength(10);
 		expect(view.recent.map((run) => run.id)).toEqual(view.recent.map((run) => run.id).sort((a, b) => b - a));
 		expect(send).toHaveBeenCalledTimes(1); // Maintenance remains quiet.
-		// A framework-owned job without a definition leaves the view and its timer is aborted.
-		await agent.harness.commit(async (tx) => {
-			const job = (await tx.doc(Schedules)).items.find((item) => item.id === "fixture-maintenance");
-			if (job) job.extension = "scheduling";
-		}, BACKGROUND_CONTEXT);
 
-		// #33: multi-task schedules reload, roll back and remove safely.
+		// #33: multi-task schedules reload, roll back and permanently remove undeclared schedules.
 		await writeFile(join(fixture, "config.json"), JSON.stringify({ time: "23:59", intervalMs: 100 }));
 		await agent.command({ chatGuid: "control", guid: "add-interval", text: "/reload" });
 		agent.harness.resume();
@@ -430,17 +425,15 @@ module.exports = ({ config, defineDoc, defineTask, defineExtension, ScheduledOut
 		await writeFile(join(fixture, "index.ts"), fixtureSource);
 		await rename(fixture, hiddenFixture);
 		await agent.command({ chatGuid: "control", guid: "remove-fixture", text: "/reload" });
-		expect(
-			(await readSchedules(agent.harness)).jobs
-				.filter((job) => job.id.startsWith("fixture-"))
-				.every((job) => !job.enabled),
-		).toBe(true);
+		expect((await readSchedules(agent.harness)).jobs.filter((job) => job.id.startsWith("fixture-"))).toEqual(
+			[],
+		);
 		now += 300;
 		await vi.waitFor(
 			async () =>
-				expect(
-					(await readSchedules(intervalHarness)).jobs.find((job) => job.id === "fixture-interval")?.runs[0],
-				).toMatchObject({ status: "completed", result: { summary: "v2" } }),
+				expect(await intervalHarness.getTask(intervalJob.taskId, BACKGROUND_CONTEXT)).toMatchObject({
+					state: { status: "terminal", outcome: { status: "completed", result: null } },
+				}),
 			{ timeout: 5000 },
 		);
 		expect((await agent.harness.snapshot(effects, BACKGROUND_CONTEXT))?.values).toEqual([
