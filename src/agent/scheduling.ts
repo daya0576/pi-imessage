@@ -2,6 +2,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import {
 	type ConversationId,
+	type Cursor,
 	configure,
 	defineDoc,
 	defineExtension,
@@ -42,7 +43,7 @@ export const Schedules = defineDoc<{ items: Schedule[] }>({
 	version: 1,
 	scope: "session",
 	initial: () => ({ items: [] }),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
 });
 
 export const RunRequests = defineDoc<{
@@ -59,7 +60,7 @@ export const RunRequests = defineDoc<{
 	version: 1,
 	scope: "session",
 	initial: () => ({ items: [] }),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
 });
 
 function nextAt(schedule: Schedule, previous: number, now: number) {
@@ -151,22 +152,28 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 							: { status: "running", checkpoint: { phase: "sleep", at: nextAt(schedule, at, now) } };
 					if (!task.input.requestId && beforeToday)
 						return { status: "running", checkpoint: { phase: "sleep", at: nextAt(schedule, at, now) } };
-					// All triggers of a job share its non-overlap boundary.
-					for (const status of ["pending", "running", "waiting", "sleeping", "completing"] as const) {
-						const existing = (
-							await tx.scanTasks({ conversationId: schedule.conversationId, kind: EXECUTION_KIND, status }, 1)
-						).items[0];
-						if (existing)
-							return {
-								status: "waiting",
-								checkpoint: {
-									phase: task.input.requestId ? "retry" : "advance",
-									at,
-									execution: existing.id as TaskId<ExecutionResult>,
-								},
-								on: [existing.id],
-								policy: "allSettled",
-							};
+					// All triggers of a job share its non-overlap boundary. Scan by status alone so
+					// SQLite uses tasks_by_status instead of walking every historical run in the chat.
+					for (const status of ["pending", "running", "waiting", "completing", "sleeping"] as const) {
+						let cursor: Cursor | undefined;
+						do {
+							const page = await tx.scanTasks({ status }, 100, cursor);
+							const existing = page.items.find(
+								(item) => item.conversationId === schedule.conversationId && item.kind === EXECUTION_KIND,
+							);
+							if (existing)
+								return {
+									status: "waiting",
+									checkpoint: {
+										phase: task.input.requestId ? "retry" : "advance",
+										at,
+										execution: existing.id as TaskId<ExecutionResult>,
+									},
+									on: [existing.id],
+									policy: "allSettled",
+								};
+							cursor = page.next;
+						} while (cursor);
 					}
 					const execution = await tx.createTask(
 						Execution,

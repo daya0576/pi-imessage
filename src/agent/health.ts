@@ -17,7 +17,7 @@ export const Sessions = defineDoc<{
 	version: 1,
 	scope: "session",
 	initial: () => ({ items: [] }),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
 });
 
 /** Explicit health checks create a fresh tool-less conversation each time and never deliver to a chat. */

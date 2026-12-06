@@ -18,5 +18,5 @@ export const Deliveries = defineDoc<{
 	history: "latest",
 	fork: "initial",
 	initial: () => ({ answers: {} }),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 64,
 });

@@ -23,11 +23,10 @@ export function readTaskTree(harness: Harness, conversationId?: ConversationId) 
 		const conversations: (ConversationRecord & { updatedAt: number; groupName?: string })[] = [];
 		const kept = new Map<TaskId, Summary>();
 		const more: Record<string, true> = {};
-		const chats = await tx.doc(Chats);
+		const chats = conversationId === undefined ? await tx.doc(Chats) : undefined;
 		const candidates = [];
-		for (const id of conversationId === undefined
-			? chats.items.map((chat) => chat.conversationId)
-			: [conversationId]) {
+		for (const id of chats ? chats.items.map((chat) => chat.conversationId) : [conversationId]) {
+			if (id === undefined) continue;
 			const conversation = await tx.conversation(id);
 			if (!conversation) continue;
 			const history = await tx.scanEntries({ conversationId: id }, 100);
@@ -42,6 +41,25 @@ export function readTaskTree(harness: Harness, conversationId?: ConversationId) 
 			.sort((a, b) => b.updatedAt - a.updatedAt || Number(b.id) - Number(a.id))
 			.slice(0, 5);
 		const queued = new Set(selected.map((conversation) => conversation.id));
+		const liveByConversation = new Map<ConversationId, Summary[]>();
+		if (selected.length > 0) {
+			// Scan by status alone so SQLite uses tasks_by_status instead of every historical task in the chat.
+			for (const status of ["pending", "running", "waiting", "sleeping", "completing"] as const) {
+				let cursor: Cursor | undefined;
+				do {
+					const page = await tx.scanTasks({ status }, 100, cursor);
+					for (const task of page.items) {
+						let list = liveByConversation.get(task.conversationId);
+						if (!list) {
+							list = [];
+							liveByConversation.set(task.conversationId, list);
+						}
+						list.push(task);
+					}
+					cursor = page.next;
+				} while (cursor);
+			}
+		}
 		// Expand only children owned by tasks in this window, not every historical subagent.
 		for (const conversation of selected) {
 			conversations.push(conversation);
@@ -53,14 +71,7 @@ export function readTaskTree(harness: Harness, conversationId?: ConversationId) 
 				newest.items.slice(0, RECENT_TASKS_PER_CONVERSATION).map((task) => [task.id, task]),
 			);
 			if (newest.items.length > RECENT_TASKS_PER_CONVERSATION) more[conversation.id] = true;
-			for (const status of ["pending", "running", "waiting", "sleeping", "completing"] as const) {
-				let cursor: Cursor | undefined;
-				do {
-					const page = await tx.scanTasks({ conversationId: conversation.id, status }, 100, cursor);
-					for (const task of page.items) local.set(task.id, task);
-					cursor = page.next;
-				} while (cursor);
-			}
+			for (const task of liveByConversation.get(conversation.id) ?? []) local.set(task.id, task);
 			for (const task of local.values()) {
 				for (let owner = task.owner; owner !== undefined && !local.has(owner) && !kept.has(owner); ) {
 					const parent = await tx.task(owner);

@@ -31,7 +31,7 @@ export const ScheduledOutbox = defineDoc<{
 	version: 1,
 	scope: "session",
 	initial: () => ({ items: [] }),
-	checkpointWhen: () => false,
+	checkpointWhen: (value, _ops, info) => value.items.length === 0 || info.deltasSinceBase >= 32,
 });
 
 export function validateSchedules(extensions: readonly WorkspaceExtension[]) {

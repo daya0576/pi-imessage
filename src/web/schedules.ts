@@ -19,41 +19,80 @@ function sumUsageTokens(usage: Readonly<UsageState>): number {
 	return total;
 }
 
+type ScheduleIndex = {
+	ownerOf: Map<ConversationId, ConversationId | undefined>;
+	tokens: Map<ConversationId, number>;
+	revisions: Map<ConversationId, number>;
+	seeded?: Promise<void>;
+};
+
+const indexes = new WeakMap<Harness, ScheduleIndex>();
+
+function scheduleIndex(harness: Harness): ScheduleIndex {
+	const existing = indexes.get(harness);
+	if (existing) return existing;
+	const index: ScheduleIndex = {
+		ownerOf: new Map(),
+		tokens: new Map(),
+		revisions: new Map(),
+	};
+	harness.observeCommits({
+		advance(publication) {
+			for (const change of publication.changes) {
+				if (change.type === "conversation") {
+					index.ownerOf.set(change.value.id, change.value.owner?.conversationId);
+				} else if (
+					change.type === "document" &&
+					change.record.kind === UsageDoc.definition.kind &&
+					change.conversationId !== undefined
+				) {
+					index.revisions.set(change.conversationId, (index.revisions.get(change.conversationId) ?? 0) + 1);
+					if (change.kind === "change")
+						index.tokens.set(change.conversationId, sumUsageTokens(change.value as UsageState));
+					else index.tokens.delete(change.conversationId);
+				} else if (change.type === "document.copy" && change.record.kind === UsageDoc.definition.kind) {
+					index.revisions.set(change.conversationId, (index.revisions.get(change.conversationId) ?? 0) + 1);
+					index.tokens.delete(change.conversationId);
+				}
+			}
+		},
+		end() {
+			index.ownerOf.clear();
+			index.tokens.clear();
+			index.revisions.clear();
+		},
+	});
+	indexes.set(harness, index);
+	return index;
+}
+
 /** Native occurrence tasks are the execution history; this view keeps no parallel log. */
 export async function readSchedules(harness: Harness) {
-	const { jobs, conversationsByRoot } = await harness.commit(async (tx) => {
-		const schedules = await tx.doc(Schedules);
-		const sends = await tx.doc(DirectSends);
-		const roots = new Set(schedules.items.map((schedule) => schedule.conversationId));
-		const conversationsByRoot = new Map<ConversationId, ConversationId[]>(
-			schedules.items.map((schedule) => [schedule.conversationId, [schedule.conversationId]]),
-		);
-		if (roots.size > 0) {
-			const ownerOf = new Map<ConversationId, ConversationId>();
+	const index = scheduleIndex(harness);
+	index.seeded ??= harness
+		.commit(async (tx) => {
 			let cursor: Cursor | undefined;
 			do {
 				const page = await tx.scanConversations({}, 500, cursor);
-				for (const conversation of page.items) {
-					if (conversation.owner) ownerOf.set(conversation.id, conversation.owner.conversationId);
-				}
+				for (const conversation of page.items)
+					index.ownerOf.set(conversation.id, conversation.owner?.conversationId);
 				cursor = page.next;
 			} while (cursor);
-			for (const id of ownerOf.keys()) {
-				if (roots.has(id)) continue;
-				const seen = new Set<ConversationId>([id]);
-				let current = ownerOf.get(id);
-				while (current !== undefined && !seen.has(current)) {
-					if (roots.has(current)) {
-						conversationsByRoot.get(current)?.push(id);
-						break;
-					}
-					seen.add(current);
-					current = ownerOf.get(current);
-				}
-			}
-		}
-		const jobs = [];
-		for (const schedule of schedules.items) {
+		}, BACKGROUND_CONTEXT)
+		.catch((error) => {
+			index.seeded = undefined;
+			throw error;
+		});
+	const [, schedules, sends] = await Promise.all([
+		index.seeded,
+		harness.snapshot(Schedules, BACKGROUND_CONTEXT),
+		harness.snapshot(DirectSends, BACKGROUND_CONTEXT),
+	]);
+	const items = schedules?.items ?? [];
+	const receipts = new Map((sends?.requests ?? []).map((item) => [item.requestId, item.textStatus]));
+	const jobs = await harness.commit(async (tx) => {
+		const rows = [];
+		for (const schedule of items) {
 			const task = await tx.task(schedule.taskId);
 			const checkpoint = task?.state.checkpoint;
 			const state =
@@ -72,10 +111,7 @@ export async function readSchedules(harness: Harness) {
 					!Array.isArray(outcome.result)
 						? outcome.result
 						: undefined;
-				const receipt =
-					typeof result?.requestId === "string"
-						? sends.requests.find((item) => item.requestId === result.requestId)
-						: undefined;
+				const textStatus = typeof result?.requestId === "string" ? receipts.get(result.requestId) : undefined;
 				return {
 					id: run.id,
 					input: run.input,
@@ -83,10 +119,10 @@ export async function readSchedules(harness: Harness) {
 					result,
 					error:
 						outcome?.status === "failed" || outcome?.status === "faulted" ? outcome.error.message : undefined,
-					delivery: receipt?.textStatus ?? (result?.requestId ? "queued" : undefined),
+					delivery: textStatus ?? (result?.requestId ? "queued" : undefined),
 				};
 			});
-			jobs.push({
+			rows.push({
 				id: schedule.id,
 				name: schedule.name,
 				kind: schedule.kind,
@@ -106,13 +142,43 @@ export async function readSchedules(harness: Harness) {
 				runs,
 			});
 		}
-		return { jobs, conversationsByRoot };
+		return rows;
 	}, BACKGROUND_CONTEXT);
+	const roots = new Set(items.map((schedule) => schedule.conversationId));
+	const conversationsByRoot = new Map<ConversationId, ConversationId[]>(
+		items.map((schedule) => [schedule.conversationId, [schedule.conversationId]]),
+	);
+	if (roots.size > 0) {
+		for (const [id, parent] of index.ownerOf) {
+			if (parent === undefined || roots.has(id)) continue;
+			const seen = new Set<ConversationId>([id]);
+			let current: ConversationId | undefined = parent;
+			while (current !== undefined && !seen.has(current)) {
+				if (roots.has(current)) {
+					conversationsByRoot.get(current)?.push(id);
+					break;
+				}
+				seen.add(current);
+				current = index.ownerOf.get(current);
+			}
+		}
+	}
 	for (const job of jobs) {
 		let tokens = 0;
 		for (const id of conversationsByRoot.get(job.conversationId) ?? [job.conversationId]) {
-			const state = await harness.snapshot(UsageDoc, id, BACKGROUND_CONTEXT);
-			if (state) tokens += sumUsageTokens(state);
+			let count = index.tokens.get(id);
+			if (count === undefined) {
+				const before = index.revisions.get(id) ?? 0;
+				const state = await harness.snapshot(UsageDoc, id, BACKGROUND_CONTEXT);
+				const loaded = state ? sumUsageTokens(state) : 0;
+				if ((index.revisions.get(id) ?? 0) === before) {
+					index.tokens.set(id, loaded);
+					count = loaded;
+				} else {
+					count = index.tokens.get(id) ?? loaded;
+				}
+			}
+			tokens += count;
 		}
 		job.tokens = tokens;
 	}

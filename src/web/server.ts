@@ -283,10 +283,15 @@ export async function startWeb(options: {
 					return;
 				}
 				const cursor = readCursor(url.searchParams.get("cursor"));
+				const [entries, receipt, live] = await Promise.all([
+					history(conversation.id, cursor),
+					delivery(conversation.id),
+					options.agent.harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT),
+				]);
 				const detail = {
-					history: await history(conversation.id, cursor),
-					delivery: await delivery(conversation.id),
-					live: await options.agent.harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT),
+					history: entries,
+					delivery: receipt,
+					live,
 					revision: viewRevision(),
 				};
 				if (!url.pathname.endsWith("/data") || url.searchParams.get("view") === "display") {
@@ -327,8 +332,8 @@ export async function startWeb(options: {
 			value = await chatSettings();
 			compact = true;
 		} else if (page === "/tasks") {
-			value = {
-				...(await readTaskTree(
+			const [tree, schedules, chats, sessions] = await Promise.all([
+				readTaskTree(
 					options.agent.harness,
 					url.searchParams.has("conversationId")
 						? (() => {
@@ -338,10 +343,16 @@ export async function startWeb(options: {
 								return Number(id) as ConversationId;
 							})()
 						: undefined,
-				)),
-				schedules: await options.agent.harness.snapshot(Schedules, BACKGROUND_CONTEXT),
-				chats: await options.agent.harness.snapshot(Chats, BACKGROUND_CONTEXT),
-				sessions: await options.agent.harness.snapshot(Sessions, BACKGROUND_CONTEXT),
+				),
+				options.agent.harness.snapshot(Schedules, BACKGROUND_CONTEXT),
+				options.agent.harness.snapshot(Chats, BACKGROUND_CONTEXT),
+				options.agent.harness.snapshot(Sessions, BACKGROUND_CONTEXT),
+			]);
+			value = {
+				...tree,
+				schedules,
+				chats,
+				sessions,
 				revision: viewRevision(),
 			};
 			compact = true;
