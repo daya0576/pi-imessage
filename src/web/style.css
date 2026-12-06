@@ -521,17 +521,6 @@ body.page-logs .native-state {
 	border-top: 1px solid var(--border);
 }
 
-.hover-tip {
-	position: fixed;
-	z-index: 10;
-	max-width: min(520px, calc(100vw - 16px));
-	padding: 6px 10px;
-	background: var(--bg);
-	border: 1px solid #666;
-	white-space: pre-wrap;
-	pointer-events: none;
-}
-
 [hidden] {
 	display: none;
 }

@@ -73,7 +73,7 @@ native `migrate` handlers for changed saved inputs/checkpoints.
 A schedule requires `id`, `name`, and a `task` name belonging to its extension.
 Schedules cannot be disabled; omit or remove a schedule to delete it permanently.
 Choose exactly one cadence: `time: "HH:MM"` or positive `intervalMs`.
-Optional fields: `description` (hover tooltip and detail summary on `/scheduled`), `kind` (category label on `/scheduled`), `chatGuid` and JSON `input`.
+Optional fields: `description` (detail summary on `/scheduled`), `group` (shared row title on `/scheduled`), `kind` (category label on `/scheduled`), `chatGuid` and JSON `input`.
 An optional `initialize(tx, conversationId)` imports business state within the
 host's atomic schedule commit. It must be replay-safe and must not send messages
 or perform external writes; use native tasks for external actions.

@@ -575,55 +575,6 @@ function renderLogs() {
 	});
 }
 
-const hoverTip = element("div", undefined, "hover-tip");
-hoverTip.hidden = true;
-document.body.append(hoverTip);
-
-function positionHoverTip(clientX, clientY) {
-	const pad = 12;
-	const width = hoverTip.offsetWidth;
-	const height = hoverTip.offsetHeight;
-	const left = Math.max(8, Math.min(clientX + pad, window.innerWidth - width - 8));
-	const top = clientY + 18 + height > window.innerHeight ? Math.max(8, clientY - height - 10) : clientY + 18;
-	hoverTip.style.left = `${left}px`;
-	hoverTip.style.top = `${top}px`;
-}
-
-function hideHoverTip() {
-	hoverTip.hidden = true;
-}
-
-view.addEventListener("pointerover", (event) => {
-	const target = event.target.closest?.("[data-tip]");
-	if (!target?.dataset.tip) {
-		hideHoverTip();
-		return;
-	}
-	hoverTip.textContent = target.dataset.tip;
-	hoverTip.hidden = false;
-	positionHoverTip(event.clientX, event.clientY);
-});
-view.addEventListener("pointermove", (event) => {
-	if (hoverTip.hidden) return;
-	const target = event.target.closest?.("[data-tip]");
-	if (!target?.dataset.tip) {
-		hideHoverTip();
-		return;
-	}
-	positionHoverTip(event.clientX, event.clientY);
-});
-view.addEventListener("pointerleave", hideHoverTip);
-view.addEventListener("focusin", (event) => {
-	const target = event.target.closest?.("[data-tip]");
-	if (!target?.dataset.tip) return;
-	hoverTip.textContent = target.dataset.tip;
-	hoverTip.hidden = false;
-	const rect = target.getBoundingClientRect();
-	positionHoverTip(rect.left + 16, rect.bottom - 8);
-});
-view.addEventListener("focusout", hideHoverTip);
-main.addEventListener("scroll", hideHoverTip, { passive: true });
-
 function formatInterval(ms) {
 	if (typeof ms !== "number" || ms <= 0) return "-";
 	if (ms % 3600000 === 0) return `every ${ms / 3600000}h`;
@@ -706,13 +657,9 @@ function groupScheduledRows(rawJobs) {
 		const requests = parts.flatMap((part) => part.requests || []).toSorted((a, b) => a.at - b.at);
 		const badStatus = parts.find((part) => ["aborted", "faulted", "failed", "missing"].includes(part.status));
 		const allRuns = parts.flatMap((part) => part.runs || []).toSorted((a, b) => b.id - a.id);
-		const description = parts
-			.map((part) => (part.description ? `${part.name}：${part.description}` : part.name))
-			.join("\n");
 		return {
 			id: primary.extension || primary.id,
 			name: groupName,
-			description,
 			kind: primary.kind,
 			timezone: primary.timezone,
 			conversationId: primary.conversationId,
@@ -729,7 +676,6 @@ function groupScheduledRows(rawJobs) {
 }
 
 function renderScheduled() {
-	hideHoverTip();
 	document.querySelector(".native-state")?.remove();
 	toolbar.replaceChildren();
 	view.replaceChildren();
@@ -864,7 +810,6 @@ function renderScheduled() {
 				? `${cadence} (${job.requests.length} one-off) / Next: ${time(job.nextAt, job.timezone)}`
 				: `${cadence} / Next: ${time(job.nextAt, job.timezone)}`;
 			const summary = element("summary", undefined, "schedule-summary");
-			if (job.description) summary.dataset.tip = job.description;
 			summary.append(
 				element("span", job.name, "schedule-name"),
 				element("span", formatTokens(job.tokens), "schedule-tokens"),
