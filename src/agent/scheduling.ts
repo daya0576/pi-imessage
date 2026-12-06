@@ -25,6 +25,7 @@ export const EXECUTION_KIND = "imessage.scheduled-execution";
 type Schedule = {
 	id: string;
 	name: string;
+	group?: string;
 	description?: string;
 	kind: string;
 	intervalMs?: number;
@@ -245,6 +246,7 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 						(extension.schedules ?? []).map((schedule) => ({
 							id: schedule.id,
 							name: schedule.name,
+							...(schedule.group?.trim() ? { group: schedule.group.trim() } : {}),
 							...(schedule.description?.trim() ? { description: schedule.description.trim() } : {}),
 							kind: schedule.kind ?? "custom",
 							...(schedule.time !== undefined ? { time: schedule.time } : {}),
@@ -263,6 +265,7 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 					if (found) {
 						// Clear old cadence and legacy enabled flag when updating an existing schedule.
 						delete (found as { enabled?: boolean }).enabled;
+						delete found.group;
 						delete found.description;
 						delete found.time;
 						delete found.intervalMs;

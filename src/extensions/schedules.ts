@@ -5,6 +5,7 @@ import { type ConversationId, defineDoc, type Extension, type Tx } from "@earend
 export type WorkspaceSchedule = {
 	id: string;
 	name: string;
+	group?: string;
 	description?: string;
 	kind?: string;
 	task: string;
@@ -42,6 +43,8 @@ export function validateSchedules(extensions: readonly WorkspaceExtension[]) {
 			if (!schedule.id?.trim() || !schedule.name?.trim()) throw new Error("Schedule requires id and name");
 			if (schedule.description !== undefined && typeof schedule.description !== "string")
 				throw new Error("Schedule description must be a string");
+			if (schedule.group !== undefined && typeof schedule.group !== "string")
+				throw new Error("Schedule group must be a string");
 			if ("enabled" in schedule && (schedule as { enabled?: unknown }).enabled !== true)
 				throw new Error("Schedules cannot be disabled; remove the schedule instead");
 			if (ids.has(schedule.id)) throw new Error(`Duplicate schedule ID: ${schedule.id}`);

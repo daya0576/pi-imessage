@@ -575,8 +575,74 @@ function renderLogs() {
 	});
 }
 
+const hoverTip = element("div", undefined, "hover-tip");
+hoverTip.hidden = true;
+document.body.append(hoverTip);
+
+function positionHoverTip(clientX, clientY) {
+	const pad = 12;
+	const width = hoverTip.offsetWidth;
+	const height = hoverTip.offsetHeight;
+	const left = Math.max(8, Math.min(clientX + pad, window.innerWidth - width - 8));
+	const top = clientY + 18 + height > window.innerHeight ? Math.max(8, clientY - height - 10) : clientY + 18;
+	hoverTip.style.left = `${left}px`;
+	hoverTip.style.top = `${top}px`;
+}
+
+function hideHoverTip() {
+	hoverTip.hidden = true;
+}
+
+view.addEventListener("pointerover", (event) => {
+	const target = event.target.closest?.("[data-tip]");
+	if (!target?.dataset.tip) {
+		hideHoverTip();
+		return;
+	}
+	hoverTip.textContent = target.dataset.tip;
+	hoverTip.hidden = false;
+	positionHoverTip(event.clientX, event.clientY);
+});
+view.addEventListener("pointermove", (event) => {
+	if (hoverTip.hidden) return;
+	const target = event.target.closest?.("[data-tip]");
+	if (!target?.dataset.tip) {
+		hideHoverTip();
+		return;
+	}
+	positionHoverTip(event.clientX, event.clientY);
+});
+view.addEventListener("pointerleave", hideHoverTip);
+view.addEventListener("focusin", (event) => {
+	const target = event.target.closest?.("[data-tip]");
+	if (!target?.dataset.tip) return;
+	hoverTip.textContent = target.dataset.tip;
+	hoverTip.hidden = false;
+	const rect = target.getBoundingClientRect();
+	positionHoverTip(rect.left + 16, rect.bottom - 8);
+});
+view.addEventListener("focusout", hideHoverTip);
+main.addEventListener("scroll", hideHoverTip, { passive: true });
+
+function formatInterval(ms) {
+	if (typeof ms !== "number" || ms <= 0) return "-";
+	if (ms % 3600000 === 0) return `every ${ms / 3600000}h`;
+	if (ms % 60000 === 0) return `every ${ms / 60000}m`;
+	if (ms % 1000 === 0) return `every ${ms / 1000}s`;
+	return `every ${ms}ms`;
+}
+
+function formatPartCadence(part) {
+	return part.times.length ? `daily ${part.times.join(", ")}` : formatInterval(part.intervalMs);
+}
+
+function humanizeExtension(name) {
+	const text = String(name || "schedule").replaceAll("-", " ");
+	return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 function groupScheduledRows(rawJobs) {
-	const merged = [];
+	const slotMerged = [];
 	const bySlotKey = new Map();
 	for (const job of rawJobs) {
 		const baseName = job.time !== undefined ? String(job.name || "").replace(/\s+\d{2}:\d{2}$/, "") : "";
@@ -588,6 +654,7 @@ function groupScheduledRows(rawJobs) {
 		const existing = key ? bySlotKey.get(key) : undefined;
 		if (existing) {
 			existing.name = baseName || existing.name;
+			if (!existing.group && job.group) existing.group = job.group;
 			if (!existing.description && job.description) existing.description = job.description;
 			existing.times.push(job.time);
 			existing.tokens += job.tokens || 0;
@@ -606,9 +673,9 @@ function groupScheduledRows(rawJobs) {
 			requests: [...(job.requests || [])],
 		};
 		if (key) bySlotKey.set(key, entry);
-		merged.push(entry);
+		slotMerged.push(entry);
 	}
-	for (const item of merged) {
+	for (const item of slotMerged) {
 		item.times.sort();
 		item.runs.sort((a, b) => b.id - a.id);
 		item.runs = item.runs.slice(0, 10);
@@ -616,10 +683,53 @@ function groupScheduledRows(rawJobs) {
 		if (item.requests.length && (item.nextAt === undefined || item.requests[0].at < item.nextAt))
 			item.nextAt = item.requests[0].at;
 	}
-	return merged;
+	const grouped = [];
+	const byExtKey = new Map();
+	for (const part of slotMerged) {
+		const extKey = part.extension ? `${part.kind || "custom"}:${part.extension}` : "";
+		const existing = extKey ? byExtKey.get(extKey) : undefined;
+		if (existing) {
+			existing.parts.push(part);
+			continue;
+		}
+		const bucket = { extKey, parts: [part] };
+		if (extKey) byExtKey.set(extKey, bucket);
+		grouped.push(bucket);
+	}
+	return grouped.map(({ parts }) => {
+		if (parts.length === 1) return { ...parts[0], parts };
+		const primary = parts.toSorted((a, b) => (b.tokens || 0) - (a.tokens || 0))[0];
+		const groupName = parts.find((part) => part.group)?.group || humanizeExtension(primary.extension);
+		const tokens = parts.reduce((sum, part) => sum + (part.tokens || 0), 0);
+		const nextCandidates = parts.map((part) => part.nextAt).filter((at) => typeof at === "number");
+		const nextAt = nextCandidates.length ? Math.min(...nextCandidates) : undefined;
+		const requests = parts.flatMap((part) => part.requests || []).toSorted((a, b) => a.at - b.at);
+		const badStatus = parts.find((part) => ["aborted", "faulted", "failed", "missing"].includes(part.status));
+		const allRuns = parts.flatMap((part) => part.runs || []).toSorted((a, b) => b.id - a.id);
+		const description = parts
+			.map((part) => (part.description ? `${part.name}：${part.description}` : part.name))
+			.join("\n");
+		return {
+			id: primary.extension || primary.id,
+			name: groupName,
+			description,
+			kind: primary.kind,
+			timezone: primary.timezone,
+			conversationId: primary.conversationId,
+			status: badStatus ? badStatus.status : primary.status,
+			times: [],
+			cadenceLabel: [...new Set(parts.map(formatPartCadence))].join(" · "),
+			nextAt,
+			tokens,
+			runs: allRuns.slice(0, 10),
+			requests,
+			parts,
+		};
+	});
 }
 
 function renderScheduled() {
+	hideHoverTip();
 	document.querySelector(".native-state")?.remove();
 	toolbar.replaceChildren();
 	view.replaceChildren();
@@ -627,13 +737,6 @@ function renderScheduled() {
 		return typeof timestamp === "number"
 			? new Date(timestamp).toLocaleString("sv-SE", { timeZone: timezone })
 			: "-";
-	}
-	function formatInterval(ms) {
-		if (typeof ms !== "number" || ms <= 0) return "-";
-		if (ms % 3600000 === 0) return `every ${ms / 3600000}h`;
-		if (ms % 60000 === 0) return `every ${ms / 60000}m`;
-		if (ms % 1000 === 0) return `every ${ms / 1000}s`;
-		return `every ${ms}ms`;
 	}
 	function formatTokens(count) {
 		if (typeof count !== "number" || count <= 0) return "0 tok";
@@ -756,12 +859,12 @@ function renderScheduled() {
 						? `${job.requests.length} pending`
 						: "scheduled";
 			const lastRun = latest ? time(latest.input?.startedAt, job.timezone) : "No executions yet";
-			const cadence = job.times.length ? `daily ${job.times.join(", ")}` : formatInterval(job.intervalMs);
+			const cadence = job.cadenceLabel || formatPartCadence(job);
 			const nextLabel = job.requests?.length
 				? `${cadence} (${job.requests.length} one-off) / Next: ${time(job.nextAt, job.timezone)}`
 				: `${cadence} / Next: ${time(job.nextAt, job.timezone)}`;
 			const summary = element("summary", undefined, "schedule-summary");
-			if (job.description) summary.title = job.description;
+			if (job.description) summary.dataset.tip = job.description;
 			summary.append(
 				element("span", job.name, "schedule-name"),
 				element("span", formatTokens(job.tokens), "schedule-tokens"),
@@ -769,10 +872,34 @@ function renderScheduled() {
 				element("span", `Last: ${lastRun}`, "schedule-last"),
 				element("span", status, "schedule-status"),
 			);
-			details.append(
-				summary,
-				historySection(job.runs || [], job.requests, job.description, job.conversationId, job.timezone),
-			);
+			if (job.parts?.length > 1) {
+				const wrapper = element("div", undefined, "schedule-parts");
+				for (const part of job.parts) {
+					const partBlock = element("div", undefined, "schedule-part");
+					const partHead = element("div", undefined, "card-header");
+					partHead.append(
+						element("span", part.name),
+						element("span", `${formatPartCadence(part)} · ${formatTokens(part.tokens)}`, "meta"),
+					);
+					partBlock.append(
+						partHead,
+						historySection(
+							part.runs || [],
+							part.requests,
+							part.description,
+							part.conversationId,
+							part.timezone,
+						),
+					);
+					wrapper.append(partBlock);
+				}
+				details.append(summary, wrapper);
+			} else {
+				details.append(
+					summary,
+					historySection(job.runs || [], job.requests, job.description, job.conversationId, job.timezone),
+				);
+			}
 			section.append(details);
 		}
 		view.append(section);
