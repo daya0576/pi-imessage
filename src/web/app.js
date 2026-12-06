@@ -699,13 +699,18 @@ function renderScheduled() {
 	}
 	const knownOrder = new Map(SCHEDULE_KINDS.map(([id], index) => [id, index]));
 	const byKind = new Map();
+	const kindTokens = new Map();
 	for (const job of jobs) {
 		const kind = job.kind || "custom";
 		if (!byKind.has(kind)) byKind.set(kind, []);
 		byKind.get(kind).push(job);
+		kindTokens.set(kind, (kindTokens.get(kind) || 0) + (job.tokens || 0));
 	}
 	const orderedKinds = [...byKind.keys()].sort(
-		(a, b) => (knownOrder.get(a) ?? 99) - (knownOrder.get(b) ?? 99) || a.localeCompare(b),
+		(a, b) =>
+			(kindTokens.get(b) || 0) - (kindTokens.get(a) || 0) ||
+			(knownOrder.get(a) ?? 99) - (knownOrder.get(b) ?? 99) ||
+			a.localeCompare(b),
 	);
 	if (scheduleKind && !byKind.has(scheduleKind)) scheduleKind = "";
 	const tabs = element("nav", undefined, "memory-tabs");
@@ -741,19 +746,12 @@ function renderScheduled() {
 			"muted",
 		),
 	);
-	const cadenceRank = (job) => {
-		if (job.times.length) {
-			const [hours, minutes] = job.times[0].split(":").map(Number);
-			return 1_000_000_000 + hours * 60 + minutes;
-		}
-		return job.intervalMs ?? Number.MAX_SAFE_INTEGER;
-	};
 	for (const kind of orderedKinds) {
 		if (scheduleKind && kind !== scheduleKind) continue;
 		const group = byKind
 			.get(kind)
-			.toSorted((a, b) => cadenceRank(a) - cadenceRank(b) || String(a.name).localeCompare(String(b.name)));
-		const groupTokens = group.reduce((sum, job) => sum + (job.tokens || 0), 0);
+			.toSorted((a, b) => (b.tokens || 0) - (a.tokens || 0) || String(a.name).localeCompare(String(b.name)));
+		const groupTokens = kindTokens.get(kind) || 0;
 		const section = element("section", undefined, "card schedule-group");
 		section.id = `schedule-kind-${kind}`;
 		const header = element("header", undefined, "card-header");
