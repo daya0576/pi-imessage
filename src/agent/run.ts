@@ -161,6 +161,7 @@ export const RunExtension = defineExtension({
 				const minutes = Math.floor((run.deadline - Date.now()) / 60000);
 				if (minutes < 1) return;
 				return {
+					kind: "continue",
 					continue: `Continue the /run task. ${minutes} minutes left; use them to verify, improve and extend the work within scope. Call end_run only if blocked or you need the user.`,
 				};
 			},

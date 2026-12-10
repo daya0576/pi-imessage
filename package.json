@@ -32,11 +32,11 @@
 		"test": "vitest run"
 	},
 	"dependencies": {
-		"@earendil-works/chord": "1.5.2",
-		"@earendil-works/pi-ai": "1.5.2",
-		"@earendil-works/pi-codemode": "1.5.2",
-		"@earendil-works/pi-coding-agent": "1.5.2",
-		"@earendil-works/pi-durable": "1.5.2",
+		"@earendil-works/chord": "1.9.0",
+		"@earendil-works/pi-ai": "1.9.0",
+		"@earendil-works/pi-codemode": "1.9.0",
+		"@earendil-works/pi-coding-agent": "1.9.0",
+		"@earendil-works/pi-durable": "1.9.0",
 		"better-sqlite3": "13.0.3",
 		"defuddle": "0.19.4",
 		"sharp": "0.35.5",

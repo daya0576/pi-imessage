@@ -21,7 +21,7 @@ it("replays JSONL durable storage into SQLite and keeps current records", async 
 		const doneId = await jsonl.mintId();
 		const commit = async (writes: readonly object[]) => {
 			const result = await jsonl.commit([writes as readonly StorageWrite[]], () => {}, BACKGROUND_CONTEXT);
-			expect(result.refused).toBeUndefined();
+			expect(result.kind).toBe("stored");
 		};
 		await commit([{ type: "conversation", value: { id: conversationId } }]);
 		await commit([

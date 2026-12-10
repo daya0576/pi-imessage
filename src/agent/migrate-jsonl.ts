@@ -279,9 +279,9 @@ export async function migrateJsonlToSqlite(directory: string, sqlitePath: string
 			const batch = pending.splice(0, pending.length);
 			pendingBytes = 0;
 			const result = await storage.commit(batch, () => {}, BACKGROUND_CONTEXT);
-			if (result.refused !== undefined || result.stored !== batch.length) {
+			if (result.kind === "refused" || result.stored !== batch.length) {
 				throw new Error(`SQLite refused a migrated commit after ${stored} stored`, {
-					cause: result.refused,
+					cause: result.kind === "refused" ? result.refused : undefined,
 				});
 			}
 			stored += result.stored;
