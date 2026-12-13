@@ -1,6 +1,6 @@
 # 0004. One JSONL storage, backed up by hand
 
-Status: accepted (2026-10-04; owner accepted 2026-10-05)
+Status: superseded by [0011](0011-sqlite-storage.md) (accepted 2026-10-05; single shared storage and `owner.lock` remain in force)
 
 **Context.** Durable can store to memory, SQLite or JSONL. The owner backs up `WORKING_DIR` with git in their dotfiles.
 
