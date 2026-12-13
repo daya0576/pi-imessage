@@ -2,16 +2,17 @@
 
 Status: proposed (2026-12-13; records the 2026-11-27 SQLite cutover)
 
-**Context.** [0004](0004-jsonl-storage.md) chose one shared JSONL directory at `WORKING_DIR/durable/` for plain-text git diffs in dotfiles. Once `main.jsonl` and its sidecars grew past several hundred MB, JSONL startup replayed the entire journal into the V8 heap and died around 2 GB, and `main.jsonl` exceeded GitHub's 100 MB file limit.
+**Problem.** [0004](0004-jsonl-storage.md) stored all Durable state as JSONL under `WORKING_DIR/durable/` for plain-text git diffs. Once `main.jsonl` (523 MB) and its ~6,400 document sidecars grew large, startup replayed the entire journal into the V8 heap and crashed around 2 GB, and `main.jsonl` exceeded GitHub's 100 MB file limit.
 
-**Decision.** Keep one shared storage directory at `WORKING_DIR/durable/` for all chats, forks and tasks under `owner.lock` (`open(..., "wx")`, never stolen), and store Durable state in SQLite at `WORKING_DIR/durable/pi.sqlite` (`openNodeSqliteStorage`):
+**Decision.**
 
-- If `pi.sqlite` does not exist and `main.jsonl` does, migrate the JSONL directory into `pi.sqlite` once before taking `owner.lock`, so a crash during migration never leaves a lock file that blocks the next start. Leave the old JSONL files untouched beside `pi.sqlite` as an unopened archive.
-- Flush queued interim direct-send callbacks before evaluating final replies: SQLite commits return before that microtask records the direct send, which otherwise sends the same text twice.
-- The framework runs no backup job; `durable/pi.sqlite*` stays out of git and workspace operations own backups ([0010](0010-framework-and-workspace.md)).
+- **Keep one shared storage directory**: all chats, forks and background tasks still share `WORKING_DIR/durable/` under a single `owner.lock` (`open(..., "wx")`, never stolen).
+- **Store state in SQLite (`durable/pi.sqlite`)**: open `WORKING_DIR/durable/pi.sqlite` via `openNodeSqliteStorage` so startup reads only live rows and current document revisions instead of replaying full history into RAM.
+- **One-time pre-lock migration**: if `pi.sqlite` is absent and `main.jsonl` exists, migrate JSONL into `pi.sqlite` once *before* acquiring `owner.lock` (so an interrupted migration never leaves a stale lock), and leave the old `*.jsonl` files untouched as an unopened archive.
+- **Keep backups in the workspace**: the framework runs no backup job; `durable/pi.sqlite*` is ignored in git and backed up by workspace operations ([0010](0010-framework-and-workspace.md)).
 
 This supersedes [0004](0004-jsonl-storage.md)'s JSONL format and git-diff backup; its single shared storage and `owner.lock` remain in force.
 
-**Consequences.** Startup reads live rows and current document revisions instead of loading full history into RAM. History on disk is binary (`sqlite3` read-only queries replace `git diff`).
+**Consequences.** Startup memory depends on active work rather than total history size. History on disk is binary and inspected read-only with `sqlite3` instead of `git diff`.
 
-**Rejected.** Keeping JSONL with periodic truncation (drops searchable chat history). One SQLite file per chat (more locks, and no cross-chat tasks).
+**Rejected.** Keeping JSONL with periodic truncation (loses searchable chat history). One SQLite file per chat (more locks, and no cross-chat tasks).
