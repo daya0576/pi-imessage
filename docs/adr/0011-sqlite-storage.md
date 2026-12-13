@@ -1,6 +1,6 @@
 # 0011. One SQLite storage at `durable/pi.sqlite`
 
-Status: proposed (supersedes [0004](0004-jsonl-storage.md))
+Status: accepted (2026-12-13; supersedes [0004](0004-jsonl-storage.md))
 
 **Problem.** [0004](0004-jsonl-storage.md) stored all Durable state as JSONL under `WORKING_DIR/durable/` for plain-text git diffs. Once `main.jsonl` (523 MB) and its ~6,400 document sidecars grew large, startup replayed the entire journal into the V8 heap and crashed around 2 GB, and `main.jsonl` exceeded GitHub's 100 MB file limit.
 
