@@ -33,7 +33,7 @@ import type { SendText } from "../src/agent/deliver.ts";
 import { DirectSends } from "../src/agent/direct-send.ts";
 import * as modelConfig from "../src/agent/models.ts";
 import { argumentSummary, commandPreview, formatProgress } from "../src/agent/progress-format.ts";
-import { Deliveries, RETRY_BACKOFF_MS, RETRY_PACE_MS, UNCERTAIN_SETTLE_MS } from "../src/agent/replies.ts";
+import { Deliveries, RETRY_BACKOFF_MS, RETRY_PACE_MS } from "../src/agent/replies.ts";
 import { Schedules } from "../src/agent/scheduling.ts";
 import { ScheduledOutbox } from "../src/extensions/schedules.ts";
 import { startApplication, startMessaging, startService } from "../src/main.ts";
@@ -95,6 +95,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.useRealTimers();
 	await service?.close();
 	service = undefined;
 	database.close();
@@ -1069,15 +1070,10 @@ it("does not advance its local cursor when admission or cursor persistence fails
 
 it("recovers confirmed-unsent replies, scheduled pushes and attachments in chat order without replaying legacy unknown, progress or superseded drafts", async () => {
 	options.intervalMs = 60_000;
-	let now = 1_700_000_000_000;
-	vi.spyOn(Date, "now").mockImplementation(() => now);
-	database.exec(`
-		ALTER TABLE message ADD COLUMN is_sent INTEGER DEFAULT 1;
-		ALTER TABLE message ADD COLUMN error INTEGER DEFAULT 0;
-		ALTER TABLE attachment ADD COLUMN transfer_name TEXT;
-		ALTER TABLE attachment ADD COLUMN transfer_state INTEGER DEFAULT 5;
-	`);
-
+	vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+	const advance = async (ms: number) => {
+		await vi.advanceTimersByTimeAsync(ms);
+	};
 	const sendAttachment = vi.mocked(options.sendAttachment);
 	sendAttachment.mockReset().mockResolvedValue(undefined);
 	const sentAttachmentCalls = () =>
@@ -1088,7 +1084,10 @@ it("recovers confirmed-unsent replies, scheduled pushes and attachments in chat 
 	let legacyReplyId = 0;
 	let supersededDraftId = 0;
 	let replacementAnswerId = 0;
-	const error10827 = new Error("execution error: An error of type -10827 has occurred. (-10827)");
+	const error10827 = tagDeliveryError(
+		new Error("execution error: An error of type -10827 has occurred. (-10827)"),
+		{ kind: "pre_send" },
+	);
 	try {
 		faux.setResponses([fauxAssistantMessage("legacy reply"), fauxAssistantMessage("obsolete held draft")]);
 		const legacy = await (
@@ -1158,28 +1157,37 @@ it("recovers confirmed-unsent replies, scheduled pushes and attachments in chat 
 	await service.close();
 	send.mockReset().mockResolvedValue(undefined);
 	sendAttachment.mockReset().mockResolvedValue(undefined);
-	service = await startMessaging(options);
+	service = await startMessaging({ ...options, autostart: false });
+	service.harness.resume();
 
-	// Drain in strict per-chat FIFO order with RETRY_PACE_MS pacing, with no new incoming messages.
-	await service.poll();
-	expect(textCalls()).toEqual([["iMessage;-;dm", "replacement answer"]]);
-	await service.poll();
-	expect(textCalls()).toEqual([["iMessage;-;dm", "replacement answer"]]); // Paced by RETRY_PACE_MS.
-	now += RETRY_PACE_MS;
-	await service.poll();
-	expect(textCalls()).toEqual([
-		["iMessage;-;dm", "replacement answer"],
-		["iMessage;-;dm", "second reply"],
-	]);
-	now += RETRY_PACE_MS;
-	await service.poll();
-	expect(textCalls()).toEqual([
-		["iMessage;-;dm", "replacement answer"],
-		["iMessage;-;dm", "second reply"],
-		["iMessage;-;dm", "scheduled push"],
-	]);
+	// The native deadline survives restart. No watcher tick, poll() or new input drives recovery.
+	const deliveries = async () =>
+		(await service?.harness.inspect(BACKGROUND_CONTEXT))?.tasks.filter(
+			({ record }) => record.kind === "imessage.delivery",
+		) ?? [];
+	const pending = await deliveries();
+	expect(pending).toHaveLength(3);
+	expect(pending.every(({ record }) => record.background)).toBe(true);
+	expect(pending.find(({ record }) => record.state.status === "sleeping")?.record.state).toMatchObject({
+		status: "sleeping",
+		until: Date.now() + RETRY_BACKOFF_MS[0],
+		checkpoint: { phase: "attempt", failures: 1 },
+	});
+	await advance(RETRY_BACKOFF_MS[0] - 1);
+	expect(textCalls()).toEqual([]);
+	await advance(1);
+	await vi.waitFor(() => expect(textCalls()).toEqual([["iMessage;-;dm", "replacement answer"]]));
+	await advance(RETRY_PACE_MS);
+	await vi.waitFor(() =>
+		expect(textCalls().map((x) => x[1])).toEqual(["replacement answer", "second reply"]),
+	);
+	await advance(RETRY_PACE_MS);
+	await vi.waitFor(() =>
+		expect(textCalls().map((x) => x[1])).toEqual(["replacement answer", "second reply", "scheduled push"]),
+	);
+	await advance(RETRY_PACE_MS);
+	await vi.waitFor(async () => expect(await deliveries()).toHaveLength(0));
 	expect(sentAttachmentCalls()).toEqual([["iMessage;-;dm", "/tmp/sched.png"]]);
-
 	// Legacy unknown, ephemeral progress, and superseded draft were never sent.
 	const dmChat = (await service.harness.snapshot(Chats, BACKGROUND_CONTEXT))?.items.find(
 		(item) => item.chatGuid === "iMessage;-;dm",
@@ -1194,7 +1202,7 @@ it("recovers confirmed-unsent replies, scheduled pushes and attachments in chat 
 	});
 	const directRequests = (await service.harness.snapshot(DirectSends, BACKGROUND_CONTEXT))?.requests ?? [];
 	expect(directRequests.find((item) => item.requestId === "legacy-direct")?.textStatus).toBe("unknown");
-	expect(directRequests.find((item) => item.requestId === "progress:999")?.textStatus).toBe("unknown");
+	expect(directRequests.find((item) => item.requestId === "progress:999")?.textStatus).toBe("not_attempted");
 	expect(directRequests.find((item) => item.requestId === "scheduled:daily:2026-12-15")).toMatchObject({
 		textStatus: "sent",
 		fileStatus: "sent",
@@ -1213,137 +1221,51 @@ it("recovers confirmed-unsent replies, scheduled pushes and attachments in chat 
 	expect(partial).toMatchObject({ textStatus: "sent", fileStatus: "retrying" });
 	send.mockClear();
 	sendAttachment.mockClear();
-	now += RETRY_BACKOFF_MS[0];
-	await service.poll();
+	await advance(RETRY_BACKOFF_MS[0]);
+	await vi.waitFor(async () => expect(await deliveries()).toHaveLength(0));
 	expect(textCalls()).toEqual([]);
 	expect(sentAttachmentCalls()).toEqual([["iMessage;-;dm", "/tmp/photo.png"]]);
-
-	// Uncertain attachment timeout settles to sent once chat.db reaches transfer_state=5, is_sent=1.
-	sendAttachment.mockClear();
-	let uploadMsgRowId = 0;
-	let uploadAttId = 0;
-	sendAttachment.mockImplementationOnce(async () => {
-		uploadMsgRowId = Number(
-			database
-				.prepare(
-					"INSERT INTO message(guid, text, is_from_me, is_sent, error, cache_has_attachments) VALUES (?,?,1,0,0,1)",
-				)
-				.run("out-att-1", null).lastInsertRowid,
-		);
-		database.prepare("INSERT INTO chat_message_join VALUES (?,?)").run(uploadMsgRowId, 1);
-		uploadAttId = Number(
-			database
-				.prepare("INSERT INTO attachment(filename, transfer_name, transfer_state) VALUES (?,?,3)")
-				.run("~/Library/Messages/Attachments/pi-imessage/123-abc-sleep.mp4", "123-abc-sleep.mp4")
-				.lastInsertRowid,
-		);
-		database.prepare("INSERT INTO message_attachment_join VALUES (?,?)").run(uploadMsgRowId, uploadAttId);
-		throw tagDeliveryError(new Error("attachment send failed: timeout"), {
-			kind: "uncertain",
-			stagedName: "123-abc-sleep.mp4",
-		});
-	});
-	const uploading = await service.sendDirect({
-		chatGuid: "iMessage;-;dm",
-		requestId: "sleep-video",
-		filePath: "/tmp/sleep.mp4",
-	});
-	expect(uploading).toMatchObject({ fileStatus: "retrying" });
-	now += UNCERTAIN_SETTLE_MS + 5_000;
-	await service.poll();
-	expect(sendAttachment).toHaveBeenCalledTimes(1); // Still uploading; never resent.
-	database.prepare("UPDATE attachment SET transfer_state=5 WHERE ROWID=?").run(uploadAttId);
-	database.prepare("UPDATE message SET is_sent=1 WHERE ROWID=?").run(uploadMsgRowId);
-	await service.poll();
-	expect(sendAttachment).toHaveBeenCalledTimes(1);
-	expect(
-		(await service.harness.snapshot(DirectSends, BACKGROUND_CONTEXT))?.requests.find(
-			(item) => item.requestId === "sleep-video",
-		)?.fileStatus,
-	).toBe("sent");
-
-	// Uncertain text failure checks attributedBody in chat.db; duplicate text is not double-counted; unparseable fails closed.
+	// Independent chats sleeping through the same outage share a persisted rate limit.
+	send.mockRejectedValueOnce(error10827);
+	await service.sendDirect({ chatGuid: "iMessage;+;group", requestId: "group", text: "group" });
+	await service.sendDirect({ chatGuid: "iMessage;-;dm", requestId: "dm", text: "dm" });
 	send.mockClear();
-	send.mockImplementationOnce(async () => {
-		const outRow = Number(
-			database
-				.prepare(
-					"INSERT INTO message(guid, text, attributedBody, is_from_me, is_sent, error) VALUES (?,?,?,1,1,0)",
-				)
-				.run(
-					"out-attr-1",
-					null,
-					Buffer.concat([Buffer.from("NSString+"), Buffer.from([17]), Buffer.from("already delivered")]),
-				).lastInsertRowid,
-		);
-		database.prepare("INSERT INTO chat_message_join VALUES (?,?)").run(outRow, 1);
-		throw new Error("AppleEvent timed out. (-1712)");
+	const nextAllowed = Date.now() + RETRY_BACKOFF_MS[0] + RETRY_PACE_MS;
+	await advance(RETRY_BACKOFF_MS[0]);
+	await vi.waitFor(async () => {
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(
+			(await deliveries()).some(
+				({ record }) => record.state.status === "sleeping" && (record.state.until ?? 0) >= nextAllowed,
+			),
+		).toBe(true);
 	});
-	const verifiedText = await service.sendDirect({
-		chatGuid: "iMessage;-;dm",
-		requestId: "uncertain-verified",
-		text: "already delivered",
-	});
-	expect(verifiedText.textStatus).toBe("sent");
-
-	// 1-to-1 rowId deduplication: ok-1 claims its row, so ok-2 knows it was unsent and safely resends.
-	send.mockImplementationOnce(async () => {
-		const okRow = Number(
-			database
-				.prepare("INSERT INTO message(guid, text, is_from_me, is_sent, error) VALUES (?,?,1,1,0)")
-				.run("out-ok-1", "OK").lastInsertRowid,
-		);
-		database.prepare("INSERT INTO chat_message_join VALUES (?,?)").run(okRow, 1);
-	});
-	await service.sendDirect({ chatGuid: "iMessage;-;dm", requestId: "ok-1", text: "OK" });
-	send.mockRejectedValueOnce(new Error("AppleEvent timed out. (-1712)"));
-	const okSecond = await service.sendDirect({ chatGuid: "iMessage;-;dm", requestId: "ok-2", text: "OK" });
-	expect(okSecond.textStatus).toBe("retrying");
-	now += UNCERTAIN_SETTLE_MS;
-	await service.poll();
+	await advance(RETRY_PACE_MS);
+	await vi.waitFor(async () => expect(await deliveries()).toHaveLength(0));
 	expect(
-		(await service.harness.snapshot(DirectSends, BACKGROUND_CONTEXT))?.requests.find(
-			(item) => item.requestId === "ok-2",
-		)?.textStatus,
-	).toBe("sent");
-
-	// Overlapping duplicate with unclaimed prior row fails closed to unknown instead of double-counting.
-	await service.sendDirect({ chatGuid: "iMessage;-;dm", requestId: "dup-unclaimed", text: "DUP" });
-	send.mockImplementationOnce(async () => {
-		const dupRow = Number(
-			database
-				.prepare("INSERT INTO message(guid, text, is_from_me, is_sent, error) VALUES (?,?,1,1,0)")
-				.run("out-dup-1", "DUP").lastInsertRowid,
-		);
-		database.prepare("INSERT INTO chat_message_join VALUES (?,?)").run(dupRow, 1);
-		throw new Error("AppleEvent timed out. (-1712)");
-	});
-	const dupSecond = await service.sendDirect({ chatGuid: "iMessage;-;dm", requestId: "dup-2", text: "DUP" });
-	expect(dupSecond.textStatus).toBe("unknown");
-
-	// Unparseable attributedBody after baseline fails closed to unknown without resending.
-	send.mockImplementationOnce(async () => {
-		const badRow = Number(
-			database
-				.prepare(
-					"INSERT INTO message(guid, text, attributedBody, is_from_me, is_sent, error) VALUES (?,?,?,1,1,0)",
-				)
-				.run("out-bad-1", null, Buffer.from("corrupt-typedstream")).lastInsertRowid,
-		);
-		database.prepare("INSERT INTO chat_message_join VALUES (?,?)").run(badRow, 1);
-		throw new Error("AppleEvent timed out. (-1712)");
-	});
-	const unparseable = await service.sendDirect({
-		chatGuid: "iMessage;-;dm",
-		requestId: "uncertain-bad",
-		text: "mystery",
-	});
-	expect(unparseable.textStatus).toBe("unknown");
-	expect(console.warn).toHaveBeenCalledWith(
-		"Direct delivery unknown",
-		"iMessage;-;dm",
-		"uncertain-bad",
-		"textStatus",
-		expect.stringContaining("unparseable_attributed_body"),
+		textCalls()
+			.map(([, text]) => text)
+			.sort(),
+	).toEqual(["dm", "group"]);
+	send.mockClear();
+	// Timeouts can leave no row until much later. A delayed row never authorizes another send.
+	sendAttachment.mockRejectedValueOnce(new Error("transfer timed out"));
+	const upload = { chatGuid: "iMessage;-;dm", requestId: "late-upload", filePath: "/tmp/sleep.mp4" };
+	expect(await service.sendDirect(upload)).toMatchObject({ fileStatus: "unknown" });
+	send.mockRejectedValueOnce(new Error('Command failed: send "(-10827)" AppleEvent timeout (-1712)'));
+	const late = { chatGuid: "iMessage;-;dm", requestId: "late-text", text: "late body" };
+	expect(await service.sendDirect(late)).toMatchObject({ textStatus: "unknown" });
+	await advance(20_000);
+	database.exec(
+		"INSERT INTO message(guid,text,is_from_me) VALUES ('late','late body',1); INSERT INTO chat_message_join VALUES(last_insert_rowid(),1)",
 	);
+	await service.close();
+	service = await startMessaging(options);
+	await advance(30_000);
+	expect(await service.sendDirect(late)).toMatchObject({ textStatus: "unknown" });
+	expect(await service.sendDirect(upload)).toMatchObject({ fileStatus: "unknown" });
+	expect(await deliveries()).toHaveLength(0);
+	expect(send).toHaveBeenCalledTimes(1);
+	expect(sendAttachment).toHaveBeenCalledTimes(2);
+	vi.useRealTimers();
 });

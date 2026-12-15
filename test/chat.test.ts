@@ -33,7 +33,7 @@ import type { MessageSender } from "../src/transport/send.ts";
 let directory: string;
 let agent: Awaited<ReturnType<typeof startService>>;
 let faux: FauxProviderHandle;
-let options: Required<Omit<Parameters<typeof startService>[0], "runScheduled" | "dbPath">>;
+let options: Required<Omit<Parameters<typeof startService>[0], "runScheduled">>;
 const send = vi.fn<SendText>();
 const sendAttachment = vi.fn<MessageSender["sendAttachment"]>();
 const textCalls = () => send.mock.calls.map(([chatGuid, text]) => [chatGuid, text]);

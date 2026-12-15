@@ -78,10 +78,23 @@ parallel UI log. The framework owns daily/interval cadence, non-overlap and reco
 defines no schedule of its own: chat context is bounded by Durable's thresholds
 against the window each model advertises. Workspace tasks own business policy and
 documents, and can commit their state and the generic outgoing item atomically.
-The host delivery poll uses existing direct-send receipts, `chat.db`-backed
-verification for uncertain attempts, and passive chat records. Confirmed-unsent
-outbox items enter `retrying` and drain in per-chat order with backoff, while
-unverifiable `unknown` receipts are never blindly replayed.
+The existing host poll discovers new final answers and `ScheduledOutbox` items.
+It never checks retry deadlines. `agent/delivery-recovery.ts` registers the native
+`imessage.delivery` background task. Admission writes the receipt, task and
+chat's last task ID in one commit. The next task in that chat waits for its
+predecessor with `runtime.waitForTask`. Text and attachment have independent
+receipts. Passive chat records use stable submission IDs.
+
+A delivery commits `sending` before calling Messages. Only an explicit
+pre-send failure or a confirmed attachment rejection can change it back to
+`retrying`. That same commit saves a sleeping checkpoint with the part, failure
+count and absolute wake time. Durable owns waking and resumption. Backoff grows
+from 5 seconds to 5 minutes, with a shared one-second spacing for retries.
+The retry window is 72 hours. Local attachment staging failures and confirmed
+transfer rejections have a three-attempt limit. A missing row, a timeout or
+an interrupted `sending` stays `unknown`. No task is built from old receipts.
+Draft reconciliation precedes admission. Progress and interim sends are one-shot.
+
 `web/schedules.ts` projects these native records, including latest-ten history.
 Daily slots and learning dates use the service machine's local timezone; the Web
 view uses the same timezone. Saved absolute deadlines survive restart.
@@ -108,7 +121,7 @@ Pi Durable Harness <--------> durable/pi.sqlite
         | final answer             +--> web/ (history and live state)
         v
 agent/deliver.ts
-  Record baseline + sending -> transport/send.ts -> sent, retrying (pre-send / verified unsent), or unknown
+  Admit imessage.delivery -> commit sending -> transport/send.ts -> sent, sleeping retry or unknown
                            |
                            v
                       Messages.app -> User

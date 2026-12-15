@@ -1,369 +1,236 @@
-import { basename } from "node:path";
-import type { Context } from "@earendil-works/chord/context";
-import type { ConversationId, Harness, Tx } from "@earendil-works/pi-durable";
-import type { Settings } from "../config/settings.ts";
+import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/chord/context";
 import {
-	classifySendError,
-	type DeliveryInspector,
-	normalizeOutgoingText,
-	type VerifyOutcome,
-} from "../transport/send.ts";
-import { Chats } from "./chats.ts";
-import { type DirectPendingPart, type DirectSendReceipt, DirectSends } from "./direct-send.ts";
-import {
-	type ActiveAttempt,
-	Deliveries,
-	type DeliveryStatus,
-	type MatchedSendRow,
-	retryDelayMs,
-} from "./replies.ts";
-import { Runs } from "./run.ts";
+	AssistantEntry,
+	type ConversationId,
+	defineExtension,
+	defineTask,
+	type EntryId,
+	type Harness,
+	type TaskId,
+	type Tx,
+} from "@earendil-works/pi-durable";
+import { isReplyEnabled, readSettings } from "../config/settings.ts";
+import { finalReplyText } from "../extensions/final-text.ts";
+import { classifySendError, type MessageSender } from "../transport/send.ts";
+import { DirectSends } from "./direct-send.ts";
+import { Deliveries, type DeliveryStatus, MAX_RETRY_AGE_MS, RETRY_PACE_MS, retryDelayMs } from "./replies.ts";
+import { RUN_RECORD, runRecord } from "./run.ts";
 
-export type SendVerificationContext = {
-	claimedRowIds: Set<number>;
-	claimedAttachmentIds: Set<number>;
-	reservedUnclaimedCount: number;
-};
+export const DELIVERY_KIND = "imessage.delivery";
+type Destination = { chatGuid: string; chat?: ConversationId; conversationId: ConversationId } & (
+	| { kind: "reply"; answerId: EntryId }
+	| { kind: "direct"; requestId: string; respectAllowlist: boolean }
+);
+type Input = Destination & { previous?: TaskId; createdAt: number; file: boolean };
+type Checkpoint =
+	| { phase: "attempt"; file: boolean; failures: number; paced?: boolean }
+	| { phase: "record" };
 
-export function directKey(chatGuid: string, requestId: string) {
-	return `${chatGuid}\0${requestId}`;
-}
-
-export function isReceiptTerminal(receipt: DirectSendReceipt): boolean {
-	const textPending = receipt.textStatus === "sending" || receipt.textStatus === "retrying";
-	const filePending = receipt.fileStatus === "sending" || receipt.fileStatus === "retrying";
-	if (textPending || filePending) return false;
-	if (receipt.fileStatus === "not_attempted" && receipt.textStatus === "sent") return false;
-	return true;
-}
-
-export function nextDirectSeq(sends: {
-	seq?: number;
-	requests: DirectSendReceipt[];
-	pending?: Record<string, { seq: number }>;
-}): number {
-	let max = sends.seq ?? 0;
-	for (const record of Object.values(sends.pending ?? {})) {
-		if (record.seq > max) max = record.seq;
-	}
-	const next = max + 1;
-	sends.seq = next;
-	return next;
-}
-
-export async function nextChatOrderSeq(tx: Tx): Promise<number> {
-	const sends = await tx.doc(DirectSends);
-	let max = sends.seq ?? 0;
-	for (const record of Object.values(sends.pending ?? {})) {
-		if (record.seq > max) max = record.seq;
-	}
-	const next = max + 1;
-	sends.seq = next;
-	return next;
-}
-
-export type DeliveryTarget = {
-	conversationId: ConversationId;
-	chatGuid: string;
-	chat?: ConversationId;
-	label?: string;
-};
-
-export async function deliveryTargets(tx: Tx): Promise<DeliveryTarget[]> {
-	const chats = (await tx.doc(Chats)).items;
-	const runs = (await tx.doc(Runs)).items;
-	return [
-		...chats,
-		...runs.map((run) => ({
-			conversationId: run.conversationId,
-			chatGuid: run.chatGuid,
-			chat: run.chat,
-			label: "/run reply",
-		})),
-	];
-}
-
-export async function hasActiveSendInChat(tx: Tx, chatGuid: string): Promise<boolean> {
-	const sends = await tx.doc(DirectSends);
-	for (const request of sends.requests) {
-		if (request.chatGuid !== chatGuid) continue;
-		if (request.textStatus === "sending" || request.fileStatus === "sending") return true;
-	}
-	for (const target of await deliveryTargets(tx)) {
-		if (target.chatGuid !== chatGuid) continue;
-		const deliveries = await tx.doc(Deliveries, target.conversationId);
-		if (Object.values(deliveries.answers).includes("sending")) return true;
-	}
-	return false;
-}
-
-export async function hasEarlierPendingInChat(
-	tx: Tx,
-	chatGuid: string,
-	beforeSeq?: number,
-): Promise<boolean> {
-	const sends = await tx.doc(DirectSends);
-	for (const pending of Object.values(sends.pending ?? {})) {
-		if (pending.chatGuid !== chatGuid) continue;
-		if (beforeSeq === undefined || pending.seq < beforeSeq) return true;
-	}
-	for (const target of await deliveryTargets(tx)) {
-		if (target.chatGuid !== chatGuid) continue;
-		const deliveries = await tx.doc(Deliveries, target.conversationId);
-		for (const [answerId, status] of Object.entries(deliveries.answers)) {
-			if (status !== "sending" && status !== "retrying") continue;
-			const seq = deliveries.retries?.[answerId]?.seq ?? 0;
-			if (beforeSeq === undefined || seq < beforeSeq) return true;
-		}
-	}
-	return false;
-}
-
-export async function hasQueuedRetriesInChat(
-	harness: Harness,
-	chatGuid: string,
-	context: Context,
-): Promise<boolean> {
-	const sends = await harness.snapshot(DirectSends, context);
-	for (const pending of Object.values(sends?.pending ?? {})) {
-		if (pending.chatGuid === chatGuid) return true;
-	}
-	const chats = (await harness.snapshot(Chats, context))?.items ?? [];
-	const runs = (await harness.snapshot(Runs, context))?.items ?? [];
-	for (const item of [...chats, ...runs]) {
-		if (item.chatGuid !== chatGuid) continue;
-		const deliveries = await harness.snapshot(Deliveries, item.conversationId, context);
-		if (Object.values(deliveries?.answers ?? {}).some((status) => status === "retrying")) return true;
-	}
-	return false;
-}
-
-export async function buildVerificationContext(
-	tx: Tx,
-	chatGuid: string,
-	attempt: ActiveAttempt,
-	targetMatch: { normText?: string; fileName?: string },
-	excludeKey: string,
-): Promise<SendVerificationContext> {
-	const claimedRowIds = new Set<number>();
-	const claimedAttachmentIds = new Set<number>();
-	let reservedUnclaimedCount = 0;
-
-	const sends = await tx.doc(DirectSends);
-	const directMatchedByKey = new Map<string, MatchedSendRow>();
-	for (const entry of sends.matched ?? []) {
-		if (entry.chatGuid !== chatGuid) continue;
-		if (entry.rowId !== undefined) claimedRowIds.add(entry.rowId);
-		if (entry.attachmentId !== undefined) claimedAttachmentIds.add(entry.attachmentId);
-		directMatchedByKey.set(entry.key, entry);
-	}
-	for (const request of sends.requests) {
-		if (request.chatGuid !== chatGuid) continue;
-		if (targetMatch.normText !== undefined && request.textStatus === "sent" && request.text) {
-			const matchKey = `direct:text:${directKey(request.chatGuid, request.requestId)}`;
-			if (matchKey !== excludeKey && normalizeOutgoingText(request.text) === targetMatch.normText) {
-				const recorded = directMatchedByKey.get(matchKey);
-				if (
-					!recorded ||
-					(recorded.rowId === undefined &&
-						(recorded.baselineRowId === undefined ||
-							attempt.baselineRowId === undefined ||
-							recorded.baselineRowId >= attempt.baselineRowId ||
-							recorded.at >= attempt.startedAt - 60_000))
-				) {
-					reservedUnclaimedCount++;
-				}
-			}
-		}
-		if (targetMatch.fileName !== undefined && request.fileStatus === "sent" && request.filePath) {
-			const matchKey = `direct:file:${directKey(request.chatGuid, request.requestId)}`;
-			if (matchKey !== excludeKey && basename(request.filePath) === targetMatch.fileName) {
-				const recorded = directMatchedByKey.get(matchKey);
-				if (
-					!recorded ||
-					(recorded.attachmentId === undefined &&
-						(recorded.baselineRowId === undefined ||
-							attempt.baselineRowId === undefined ||
-							recorded.baselineRowId >= attempt.baselineRowId ||
-							recorded.at >= attempt.startedAt - 60_000))
-				) {
-					reservedUnclaimedCount++;
-				}
-			}
-		}
-	}
-
-	for (const target of await deliveryTargets(tx)) {
-		if (target.chatGuid !== chatGuid) continue;
-		const deliveries = await tx.doc(Deliveries, target.conversationId);
-		for (const [answerId, status] of Object.entries(deliveries.answers)) {
-			const recorded = deliveries.matched?.[answerId];
-			if (recorded?.rowId !== undefined) claimedRowIds.add(recorded.rowId);
-			if (recorded?.attachmentId !== undefined) claimedAttachmentIds.add(recorded.attachmentId);
-			if (targetMatch.normText === undefined || status !== "sent") continue;
-			const matchKey = `reply:${target.conversationId}:${answerId}`;
-			if (matchKey === excludeKey) continue;
-			if (
-				recorded &&
-				recorded.normText === targetMatch.normText &&
-				recorded.rowId === undefined &&
-				(recorded.baselineRowId === undefined ||
-					attempt.baselineRowId === undefined ||
-					recorded.baselineRowId >= attempt.baselineRowId ||
-					recorded.at >= attempt.startedAt - 60_000)
-			) {
-				reservedUnclaimedCount++;
-			}
-		}
-	}
-
-	return { claimedRowIds, claimedAttachmentIds, reservedUnclaimedCount };
-}
-
-export function verifyAttemptWithContext(
-	inspector: DeliveryInspector,
-	target:
-		| { kind: "text"; chatGuid: string; text: string }
-		| { kind: "file"; chatGuid: string; filePath: string },
-	attempt: ActiveAttempt,
-	context: SendVerificationContext,
-): VerifyOutcome {
-	if (attempt.baselineRowId === undefined) return { outcome: "ambiguous", reason: "missing_baseline" };
-	if (target.kind === "text") {
-		return inspector.verifyText({
-			chatGuid: target.chatGuid,
-			text: target.text,
-			baselineRowId: attempt.baselineRowId,
-			richMarkdown: attempt.richText?.enabled ? attempt.richText.markdown : undefined,
-			claimedRowIds: context.claimedRowIds,
-			reservedUnclaimedCount: context.reservedUnclaimedCount,
-		});
-	}
-	return inspector.verifyAttachment({
-		chatGuid: target.chatGuid,
-		filePath: target.filePath,
-		baselineRowId: attempt.baselineRowId,
-		baselineAttachmentId: attempt.baselineAttachmentId,
-		stagedName: attempt.stagedName,
-		claimedRowIds: context.claimedRowIds,
-		claimedAttachmentIds: context.claimedAttachmentIds,
-		reservedUnclaimedCount: context.reservedUnclaimedCount,
-	});
-}
-
-export function recordDirectMatched(
-	sends: { matched?: (MatchedSendRow & { chatGuid: string; key: string })[] },
-	entry: MatchedSendRow & { chatGuid: string; key: string },
-) {
-	sends.matched ??= [];
-	const existing = sends.matched.findIndex((item) => item.key === entry.key);
-	if (existing >= 0) sends.matched[existing] = entry;
-	else sends.matched.push(entry);
-	if (sends.matched.length > 256) sends.matched.splice(0, sends.matched.length - 256);
-}
-
-export function evaluateAttemptFailure(input: {
-	error: unknown;
-	now: number;
-	attempts: number;
-	maxAttempts?: number;
-	ephemeral?: boolean;
-	activeAttempt: ActiveAttempt;
-	inspector?: DeliveryInspector;
-	verify?: () => VerifyOutcome;
-}): {
-	status: DeliveryStatus;
-	retry?: Omit<DirectPendingPart, "activeAttempt"> & { activeAttempt?: ActiveAttempt };
-	matched?: { rowId: number; attachmentId?: number };
-	warning?: string;
-	hostWidePreSend: boolean;
-} {
-	const classified = classifySendError(input.error);
-	if (input.ephemeral || classified.kind === "permanent") {
+/** Resolve only the receipt named at admission. Old receipts cannot create tasks. */
+async function part(tx: Tx, input: Destination, file: boolean) {
+	if (input.kind === "reply") {
+		const { answers } = await tx.doc(Deliveries, input.conversationId);
+		const key = String(input.answerId);
+		const entry = await tx.entry(AssistantEntry, input.answerId);
 		return {
-			status: "unknown",
-			warning: classified.message,
-			hostWidePreSend: false,
-		};
-	}
-
-	if (classified.kind === "pre_send") {
-		if (input.verify && input.activeAttempt.baselineRowId !== undefined) {
-			const verified = input.verify();
-			if (verified.outcome === "sent") {
-				return {
-					status: "sent",
-					matched: { rowId: verified.matchedRowId, attachmentId: verified.matchedAttachmentId },
-					hostWidePreSend: false,
-				};
-			}
-		}
-		const maxAttempts = classified.maxAttempts ?? input.maxAttempts;
-		if (maxAttempts !== undefined && input.attempts >= maxAttempts) {
-			return {
-				status: "unknown",
-				warning: classified.message,
-				hostWidePreSend: false,
-			};
-		}
-		return {
-			status: "retrying",
-			retry: {
-				attempts: input.attempts,
-				...(maxAttempts !== undefined ? { maxAttempts } : {}),
-				nextAttemptAt: input.now + retryDelayMs(input.attempts),
-				lastError: classified.message,
+			status: answers[key],
+			value: finalReplyText(entry?.model?.[0]),
+			set: (status: DeliveryStatus) => {
+				answers[key] = status;
 			},
-			warning: classified.message,
-			hostWidePreSend: maxAttempts === undefined,
 		};
 	}
-
-	// Uncertain failure: verify against chat.db before retrying or failing closed to unknown.
-	if (
-		!input.inspector ||
-		!input.verify ||
-		input.activeAttempt.baselineRowId === undefined ||
-		input.activeAttempt.richText?.enabled
-	) {
-		return {
-			status: "unknown",
-			warning: classified.message,
-			hostWidePreSend: false,
-		};
-	}
-
-	const verified = input.verify();
-	if (verified.outcome === "sent") {
-		return {
-			status: "sent",
-			matched: { rowId: verified.matchedRowId, attachmentId: verified.matchedAttachmentId },
-			hostWidePreSend: false,
-		};
-	}
-	if (verified.outcome === "ambiguous") {
-		return {
-			status: "unknown",
-			warning: `${classified.message} (${verified.reason})`,
-			hostWidePreSend: false,
-		};
-	}
+	const receipt = (await tx.doc(DirectSends)).requests.find(
+		(r) => r.chatGuid === input.chatGuid && r.requestId === input.requestId,
+	);
+	if (!receipt) throw new Error("Direct send receipt is missing");
+	const field = file ? "fileStatus" : "textStatus";
 	return {
-		status: "retrying",
-		retry: {
-			attempts: input.attempts,
-			...(input.maxAttempts !== undefined ? { maxAttempts: input.maxAttempts } : {}),
-			nextAttemptAt: input.now + 2_000,
-			lastError: classified.message,
-			activeAttempt: {
-				...input.activeAttempt,
-				...(classified.stagedName ? { stagedName: classified.stagedName } : {}),
-				uncertainError: classified.message,
-			},
+		status: receipt[field],
+		value: file ? receipt.filePath : receipt.text,
+		receipt,
+		set: (status: DeliveryStatus) => {
+			receipt[field] = status;
 		},
-		warning: classified.message,
-		hostWidePreSend: false,
 	};
 }
 
-export type RichTextResolver = (settings: Settings, chatGuid: string) => Settings["richText"] | undefined;
+async function finish(tx: Tx, input: Input, id: TaskId) {
+	const { tails } = await tx.doc(DirectSends);
+	const key = `chat:${input.chatGuid}`;
+	if (tails?.[key] === id) delete tails[key];
+	return { status: "terminal", outcome: { status: "completed", result: null } } as const;
+}
+
+export function deliveryExtension(workingDir: string, sender: MessageSender) {
+	const Delivery = defineTask<Input, Checkpoint, null>({
+		name: DELIVERY_KIND,
+		version: 1,
+		initial: (input) => ({ phase: "attempt", file: input.file, failures: 0 }),
+		phases: {
+			async attempt(task, runtime, context) {
+				const { input } = task;
+				const checkpoint = task.state.checkpoint;
+				const { file, failures } = checkpoint;
+				if (input.previous !== undefined) await runtime.waitForTask(input.previous, context);
+				const settings =
+					input.kind === "reply" || input.respectAllowlist ? await readSettings(workingDir) : undefined;
+				const enabled = !settings || isReplyEnabled(settings, input.chatGuid);
+				let content: string | undefined;
+				// Commit the external-effect fence before calling Messages. If this phase is
+				// interrupted, the next invocation may see sending/unknown, never permission to send.
+				await runtime.commit(async (tx) => {
+					const item = await part(tx, input, file);
+					if (item.status !== "retrying") return { status: "running", checkpoint: { phase: "record" } };
+					const now = runtime.now();
+					if (!item.value || Date.now() - input.createdAt >= MAX_RETRY_AGE_MS) {
+						item.set("unknown");
+						return { status: "running", checkpoint: { phase: "record" } };
+					}
+					const sends = await tx.doc(DirectSends);
+					const paced = checkpoint.paced || failures > 0 || input.previous !== undefined;
+					const until = Math.max(
+						sends.cooldownUntil ?? 0,
+						paced ? (sends.nextRetryAt ?? 0) : 0,
+						enabled ? 0 : now + 60_000,
+					);
+					if (until > now) return { status: "sleeping", until, checkpoint: { ...checkpoint, paced: true } };
+					if (paced) sends.nextRetryAt = now + RETRY_PACE_MS;
+					item.set("sending");
+					content = item.value;
+				}, context);
+				if (!content) return;
+				let failure: ReturnType<typeof classifySendError> | undefined;
+				try {
+					if (file) await sender.sendAttachment(input.chatGuid, content);
+					else if (input.kind === "reply")
+						await sender.sendMessage(input.chatGuid, content, settings?.richText);
+					else await sender.sendMessage(input.chatGuid, content);
+				} catch (error) {
+					failure = classifySendError(error);
+				}
+				await runtime.commit(async (tx) => {
+					const item = await part(tx, input, file);
+					if (item.status !== "sending") return { status: "running", checkpoint: { phase: "record" } };
+					if (
+						failure?.kind === "pre_send" &&
+						(failure.maxAttempts === undefined || failures + 1 < failure.maxAttempts)
+					) {
+						item.set("retrying");
+						const now = runtime.now();
+						console.warn(
+							"Delivery retry scheduled",
+							task.id,
+							file ? "file" : "text",
+							failures + 1,
+							retryDelayMs(failures + 1),
+						);
+						if (failure.maxAttempts === undefined)
+							(await tx.doc(DirectSends)).cooldownUntil = now + retryDelayMs(1);
+						return {
+							status: "sleeping",
+							until: now + retryDelayMs(failures + 1),
+							checkpoint: { ...checkpoint, failures: failures + 1 },
+						};
+					}
+					item.set(failure ? "unknown" : "sent");
+					if (failure) console.warn("Delivery unknown", task.id, file ? "file" : "text", failure.kind);
+					if (!failure && !file && item.receipt?.fileStatus === "not_attempted") {
+						item.receipt.fileStatus = "retrying";
+						return { status: "running", checkpoint: { phase: "attempt", file: true, failures: 0 } };
+					}
+					return { status: "running", checkpoint: { phase: "record" } };
+				}, context);
+			},
+			async record(task, runtime, context) {
+				const { input } = task;
+				if (input.chat !== undefined) {
+					const chat = await runtime.conversation(input.chat, context);
+					if (!chat) throw new Error("Missing chat for delivery");
+					let requestId: string;
+					let text: string;
+					if (input.kind === "reply") {
+						const status = (await runtime.snapshot(Deliveries, input.conversationId, context))?.answers[
+							String(input.answerId)
+						];
+						const answer = await runtime.entry(AssistantEntry, input.answerId, context);
+						requestId = `${RUN_RECORD}:${input.answerId}`;
+						text = `[/run reply, ${status}]\n${finalReplyText(answer?.model?.[0])}`;
+					} else {
+						const receipt = (await runtime.snapshot(DirectSends, context))?.requests.find(
+							(r) => r.chatGuid === input.chatGuid && r.requestId === input.requestId,
+						);
+						if (!receipt) throw new Error("Missing direct send");
+						requestId = `direct:${input.requestId}`;
+						text = [
+							receipt.text ? `[sent message, ${receipt.textStatus}]\n${receipt.text}` : undefined,
+							receipt.fileStatus === "sent" || receipt.fileStatus === "unknown"
+								? `[sent file, ${receipt.fileStatus}] ${receipt.filePath}`
+								: undefined,
+						]
+							.filter(Boolean)
+							.join("\n");
+					}
+					await chat.submit({ type: "write", requestId, entry: runRecord(text, runtime.now()) }, context);
+				}
+				await runtime.commit((tx) => finish(tx, input, task.id), context);
+			},
+		},
+		async abort(task, runtime, context) {
+			await runtime.commit(async (tx) => {
+				const checkpoint = task.state.checkpoint;
+				if (checkpoint.phase === "attempt") {
+					const item = await part(tx, task.input, checkpoint.file);
+					if (item.status === "retrying" || item.status === "sending") item.set("unknown");
+				}
+				await finish(tx, task.input, task.id);
+				return { status: "terminal", outcome: { status: "aborted" } };
+			}, context);
+		},
+	});
+	return {
+		extension: defineExtension({ name: "delivery", tasks: [Delivery] }),
+		async admit(tx: Tx, destination: Destination, file = false) {
+			const sends = await tx.doc(DirectSends);
+			const key = `chat:${destination.chatGuid}`;
+			sends.tails ??= {};
+			const previous = sends.tails[key];
+			const id = await tx.createTask(
+				Delivery,
+				{ ...destination, file, createdAt: Date.now(), ...(previous !== undefined ? { previous } : {}) },
+				{
+					conversationId: destination.conversationId,
+					ownership: { kind: "conversation" },
+					background: true,
+				},
+			);
+			sends.tails[key] = id;
+			return previous === undefined ? id : undefined;
+		},
+	};
+}
+export type AdmitDelivery = ReturnType<typeof deliveryExtension>["admit"];
+
+/** Return the initial receipt to a synchronous caller. Sleeping work belongs to Durable. */
+export async function firstReceipt(harness: Harness, id: TaskId | undefined) {
+	if (id === undefined) return;
+	const { context, cancel } = withCancel(BACKGROUND_CONTEXT);
+	// Cancel only our wait on the first persisted sleep, never the background task.
+	const observation = harness.observeCommits({
+		advance({ changes }) {
+			for (const change of changes)
+				if (change.type === "task" && change.value.id === id && change.value.state.status === "sleeping")
+					cancel();
+		},
+		end() {},
+	});
+	try {
+		if ((await harness.getTask(id, BACKGROUND_CONTEXT))?.state.status === "sleeping") return;
+		await harness.waitForTask(id, context);
+	} catch (error) {
+		if (!context.abortSignal?.aborted) throw error;
+	} finally {
+		observation.detach();
+		cancel();
+	}
+}

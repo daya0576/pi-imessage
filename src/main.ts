@@ -13,15 +13,21 @@ import {
 	WatchCursor,
 } from "./agent/chats.ts";
 import { compactionReply, isCommand, runCommand } from "./agent/commands.ts";
-import { deliverReplies, drainPendingDeliveries, recoverSending, type SendText } from "./agent/deliver.ts";
-import { isReceiptTerminal } from "./agent/delivery-recovery.ts";
-import { type DirectSendInput, type DirectSendOptions, deliverDirect } from "./agent/direct-send.ts";
+import { deliverReplies, recoverSending, type SendText } from "./agent/deliver.ts";
+import { deliveryExtension, firstReceipt } from "./agent/delivery-recovery.ts";
+import {
+	type DirectSendInput,
+	type DirectSendOptions,
+	DirectSends,
+	directReceipt,
+	sendNotice,
+} from "./agent/direct-send.ts";
 import { openHarness } from "./agent/harness.ts";
 import { submitHealth } from "./agent/health.ts";
 import { openModels, readDefaults, requestSettings, withModelPolicy } from "./agent/models.ts";
 import { startProgress } from "./agent/progress.ts";
 import { loadPrompt } from "./agent/prompt.ts";
-import { Runs, runRecord } from "./agent/run.ts";
+import { Runs } from "./agent/run.ts";
 import { deliverScheduled, EXECUTION_KIND, Schedules, schedulingExtension } from "./agent/scheduling.ts";
 import { isReplyEnabled, readSettings } from "./config/settings.ts";
 import { createBrowser } from "./extensions/browser.ts";
@@ -35,7 +41,7 @@ import { webExtension } from "./extensions/web.ts";
 import { loadWorkspaceExtensions, workspaceExtension } from "./extensions/workspace.ts";
 import { archiveAttachments } from "./transport/attachments.ts";
 import { openHttpTransport } from "./transport/http.ts";
-import { type DeliveryInspector, type MessageSender, openDeliveryInspector } from "./transport/send.ts";
+import type { MessageSender } from "./transport/send.ts";
 import { createWatcher } from "./transport/watch.ts";
 import { startWeb } from "./web/server.ts";
 
@@ -72,7 +78,6 @@ export async function startService(
 	options: {
 		workingDir: string;
 		agentDir: string;
-		dbPath?: string;
 		runtime?: { models: Models; defaults: AgentDefaults };
 		/** Optional tool selection for isolated callers; rebuilt at startup and on /reload. */
 		extensions?: () => readonly Extension[] | Promise<readonly Extension[]>;
@@ -96,10 +101,9 @@ export async function startService(
 	const defaults = { ...runtime.defaults, model: { ...runtime.defaults.model } };
 	const browser = await createBrowser(options.workingDir, options.agentDir);
 	const codemode = createCodemode();
-	let inspector: DeliveryInspector | undefined;
+	const sender = { sendMessage: options.send, sendAttachment: options.sendAttachment };
+	const delivery = deliveryExtension(options.workingDir, sender);
 	const closeResources = async () => {
-		inspector?.close();
-		inspector = undefined;
 		await codemode.close();
 		await browser.close();
 	};
@@ -109,6 +113,7 @@ export async function startService(
 		const extraOffered = new Set((await readSettings(options.workingDir)).offeredTools);
 		const defer = <T extends Extension>(extension: T) => deferRare(extension, extraOffered);
 		const extensions = [
+			delivery.extension,
 			await loadPrompt(options.workingDir, options.agentDir),
 			...(!options.extensions
 				? [
@@ -214,12 +219,8 @@ export async function startService(
 				throw new Error(`Missing extension for unfinished schedule: ${saved.id}`);
 		}
 		await scheduling.initialize(activeExtensions);
-		inspector = options.dbPath ? openDeliveryInspector(options.dbPath) : undefined;
-		await recoverSending(harness, inspector);
-		progress = await startProgress(harness, options.workingDir, {
-			sendMessage: options.send,
-			sendAttachment: options.sendAttachment,
-		});
+		await recoverSending(harness);
+		progress = await startProgress(harness, options.workingDir, sender);
 	} catch (error) {
 		await owner.close(closeResources);
 		throw error;
@@ -307,7 +308,6 @@ export async function startService(
 
 	let closed = false;
 	let closing: Promise<void> | undefined;
-	const retryState = { lastRetryAttemptAt: 0, cooldownUntil: 0, draining: false };
 	const operations = new Set<Promise<unknown>>();
 	function track<T>(run: () => Promise<T>): Promise<T> {
 		if (closed) return Promise.reject(new Error("Agent is closed"));
@@ -414,20 +414,12 @@ export async function startService(
 								? undefined
 								: await (await harness.submission(id, BACKGROUND_CONTEXT))?.status(BACKGROUND_CONTEXT);
 						text = compactionReply(outcome, placement);
+						await progress.flush();
 					}
 					if (text)
-						await deliverDirect(
-							harness,
+						await service.sendDirect(
 							{ chatGuid: snapshot.chatGuid, requestId: `command:${snapshot.guid}`, text },
-							{ sendMessage: options.send, sendAttachment: options.sendAttachment },
-							{
-								inspector,
-								recordInChat: false,
-								cooldownUntil: retryState.cooldownUntil,
-								onHostWidePreSend: () => {
-									retryState.cooldownUntil = Date.now() + 5_000;
-								},
-							},
+							{ recordInChat: false },
 						);
 				};
 				// A long command (compaction) must not hold the watcher; its reply follows the task.
@@ -443,41 +435,32 @@ export async function startService(
 		sendDirect(input: DirectSendInput, sendOptions: DirectSendOptions = {}) {
 			const snapshot = { ...input };
 			return track(async () => {
-				const receipt = await deliverDirect(
-					harness,
-					snapshot,
-					{
-						sendMessage: options.send,
-						sendAttachment: options.sendAttachment,
-					},
-					{
-						...sendOptions,
-						inspector,
-						cooldownUntil: retryState.cooldownUntil,
-						onHostWidePreSend: () => {
-							retryState.cooldownUntil = Date.now() + 5_000;
-						},
-					},
-				);
-				if (sendOptions.recordInChat === false || !isReceiptTerminal(receipt)) return receipt;
-				const parts = [
-					receipt.textStatus === "sent" || receipt.textStatus === "unknown"
-						? `[sent message, ${receipt.textStatus}]\n${receipt.text}`
-						: undefined,
-					receipt.fileStatus === "sent" || receipt.fileStatus === "unknown"
-						? `[sent file, ${receipt.fileStatus}] ${receipt.filePath}`
-						: undefined,
-				].filter((part) => part !== undefined);
-				if (parts.length > 0)
-					await (await chatConversation(harness, defaults, receipt.chatGuid)).submit(
+				if (sendOptions.ephemeral || /^(progress|interim):/.test(snapshot.requestId))
+					return sendNotice(harness, snapshot, sender);
+				const chat = await chatConversation(harness, defaults, snapshot.chatGuid);
+				const accepted = await harness.commit(async (tx) => {
+					const { existing, receipt } = directReceipt((await tx.doc(DirectSends)).requests, snapshot);
+					if (existing) return { receipt: { ...receipt } };
+					const task = await delivery.admit(
+						tx,
 						{
-							type: "write",
-							requestId: `direct:${receipt.requestId}`,
-							entry: runRecord(parts.join("\n"), Date.now()),
+							kind: "direct",
+							chatGuid: snapshot.chatGuid,
+							requestId: snapshot.requestId,
+							respectAllowlist: !!sendOptions.respectAllowlist,
+							conversationId: chat.id,
+							...(sendOptions.recordInChat === false ? {} : { chat: chat.id }),
 						},
-						BACKGROUND_CONTEXT,
+						!receipt.text,
 					);
-				return receipt;
+					return { task };
+				}, BACKGROUND_CONTEXT);
+				if (accepted.receipt) return accepted.receipt;
+				await firstReceipt(harness, accepted.task);
+				return harness.commit(
+					async (tx) => ({ ...directReceipt((await tx.doc(DirectSends)).requests, snapshot).receipt }),
+					BACKGROUND_CONTEXT,
+				);
 			});
 		},
 		// Explicit host boundary; no model loop, timer or transport runs on import.
@@ -487,37 +470,14 @@ export async function startService(
 				// Interim sends are queued on commit. SQLite commits return before that microtask
 				// writes the direct-send record, so settle them before deciding the final reply.
 				await progress.flush();
-				await deliverReplies(
-					harness,
-					storage,
-					async (chatGuid, text) => {
-						await progress.flush();
-						await options.send(chatGuid, text, settings.richText);
-					},
-					(chatGuid) => isReplyEnabled(settings, chatGuid),
-					{
-						inspector,
-						richText: settings.richText,
-						cooldownUntil: retryState.cooldownUntil,
-						onHostWidePreSend: () => {
-							retryState.cooldownUntil = Date.now() + 5_000;
-						},
-					},
+				await deliverReplies(harness, storage, delivery.admit, (chatGuid) =>
+					isReplyEnabled(settings, chatGuid),
 				);
 				await deliverScheduled(
 					harness,
 					(input) => service.sendDirect(input, { respectAllowlist: true, recordInChat: true }),
 					(chatGuid) => isReplyEnabled(settings, chatGuid),
 				);
-				await drainPendingDeliveries({
-					harness,
-					defaults,
-					sender: { sendMessage: options.send, sendAttachment: options.sendAttachment },
-					inspector,
-					enabled: (chatGuid) => isReplyEnabled(settings, chatGuid),
-					richText: settings.richText,
-					state: retryState,
-				});
 			});
 		},
 		close() {

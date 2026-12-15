@@ -101,9 +101,11 @@ is reread for each notice; old tasks, ephemeral progress/interim notices, and
 unverifiable `unknown` sends are not replayed, and new ephemeral notices are
 suppressed for a chat while it has queued `retrying` deliveries. User-visible
 final replies, `ScheduledOutbox` items (text and attachments), command replies,
-and explicit `send_message` items that fail before delivery or are verified
-unsent in `chat.db` enter `retrying` and drain automatically in per-chat order
-across restarts. `/verbose on|off` in a chat
+and explicit `send_message` items use native Durable background tasks. `retrying`
+means waiting for an earlier send, a rate limit, or a retry after confirmed
+failure. Each chat retains admission order across restarts. An interrupted
+`sending` becomes `unknown`. A timeout and an absent `chat.db` row give no
+permission to resend. `/verbose on|off` in a chat
 overrides this default for that chat only and `/verbose default` removes the
 override.
 

@@ -54,12 +54,6 @@ export function readDeliveryErrorMeta(error: unknown): DeliveryErrorMeta | undef
 	return undefined;
 }
 
-export function stripRichMarkdown(text: string): string {
-	return parseMarkdownToSpans(text)
-		.map((span) => span.text)
-		.join("");
-}
-
 interface Span {
 	text: string;
 	bold: boolean;
@@ -237,11 +231,11 @@ export function sendRichTextMessage(
 		const recipient = recipientFromChatGuid(chatGuid);
 		try {
 			await copyRichTextToClipboard(text, resolvedOptions);
+			await openConversation(recipient);
 		} catch (error) {
 			throw tagDeliveryError(error, { kind: "pre_send" });
 		}
 		try {
-			await openConversation(recipient);
 			await pasteAndSend();
 		} catch (error) {
 			throw tagDeliveryError(error, { kind: "uncertain" });

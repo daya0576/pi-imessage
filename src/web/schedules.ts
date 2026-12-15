@@ -14,8 +14,9 @@ function scheduledDeliveryStatus(receipt: DirectSendReceipt): string | undefined
 		(status): status is NonNullable<typeof status> => status !== null,
 	);
 	if (statuses.includes("sending")) return "sending";
-	if (statuses.includes("retrying") || statuses.includes("not_attempted")) return "retrying";
 	if (statuses.includes("unknown")) return "unknown";
+	if (statuses.includes("retrying")) return "retrying";
+	if (statuses.includes("not_attempted")) return "not_attempted";
 	if (statuses.includes("sent")) return "sent";
 	return undefined;
 }

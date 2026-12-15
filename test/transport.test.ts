@@ -195,23 +195,20 @@ it("keeps CLI archives separate from Messages staging and verifies transfers wit
 	expect(await readFile(filePath, "utf8")).toBe("local fixture");
 
 	// #delivery-recovery: classify pre-send vs uncertain errors, attachment tags, and 0x82 attributedBody.
-	expect(
-		classifySendError(new Error("execution error: An error of type -10827 has occurred. (-10827)")),
-	).toEqual({
-		kind: "pre_send",
-		message: "execution error: An error of type -10827 has occurred. (-10827)",
-	});
-	expect(classifySendError(new Error("Messages got an error: Can't get buddy. (-1728)"))).toMatchObject({
-		kind: "pre_send",
-		maxAttempts: 3,
-	});
-	expect(classifySendError(new Error("AppleEvent timed out. (-1712)"))).toMatchObject({ kind: "uncertain" });
-	expect(
-		classifySendError(Object.assign(new Error("spawn osascript ENOENT"), { code: "ENOENT" })),
-	).toMatchObject({
-		kind: "pre_send",
-	});
-
+	const diagnostic = "17:21: execution error: An error of type -10827 has occurred. (-10827)";
+	for (const [stderr, killed, expected] of [
+		[diagnostic, false, "pre_send"],
+		[diagnostic, true, "uncertain"],
+		["AppleEvent timed out. (-1712)", false, "uncertain"],
+		["", false, "uncertain"],
+	] as const) {
+		execute.mockRejectedValueOnce(
+			Object.assign(new Error('Command failed: send "(-10827)"'), { stderr, killed }),
+		);
+		const error = await options.send("iMessage;+;group", "(-10827)").catch((error) => error);
+		expect(classifySendError(error).kind).toBe(expected);
+	}
+	expect(classifySendError(new Error(diagnostic)).kind).toBe("uncertain");
 	let failedAttachmentError: unknown;
 	try {
 		await options.sendAttachment("iMessage;+;group", filePath);

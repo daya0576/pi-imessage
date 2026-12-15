@@ -21,16 +21,13 @@ import { copyFile, mkdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { promisify } from "node:util";
-import Database from "better-sqlite3";
 import type { Settings } from "../config/settings.ts";
 import {
 	type DeliveryFailureKind,
 	readDeliveryErrorMeta,
 	sendRichTextMessage,
-	stripRichMarkdown,
 	tagDeliveryError,
 } from "./rich-text.ts";
-import { decodeMessageText } from "./watch.ts";
 
 type RichTextSettings = Settings["richText"];
 
@@ -115,7 +112,7 @@ end tell`;
  *
  * Returns the staged path; caller is responsible for cleanup after send.
  */
-export function sanitizedAttachmentName(filePath: string): string {
+function sanitizedAttachmentName(filePath: string): string {
 	const ext = extname(filePath);
 	const base = basename(filePath, ext)
 		.replace(/[^A-Za-z0-9._-]/g, "_")
@@ -136,7 +133,7 @@ async function stageAttachment(
 	await mkdir(stagingDirectory, { recursive: true, mode: 0o755 });
 	const stagedPath = join(
 		stagingDirectory,
-		`${Date.now()}-${randomUUID().slice(0, 8)}-${sanitizedAttachmentName(sourcePath)}`,
+		`${Date.now()}-${randomUUID()}-${sanitizedAttachmentName(sourcePath)}`,
 	);
 	await copyFile(sourcePath, stagedPath);
 	return {
@@ -161,19 +158,20 @@ interface AttachmentStatus {
 /** Poll chat.db until the staged attachment finishes transferring (or times out). */
 async function verifyAttachmentSent(
 	stagedPath: string,
+	chatGuid: string,
 	timeoutMs: number,
 	dbPath: string,
 ): Promise<AttachmentStatus & { ok: boolean; detail: string }> {
 	const stagedBase = basename(stagedPath);
 	// filename in chat.db can be stored as absolute path or "~/Library/Messages/Attachments/...",
 	// so match on the unique basename we generated (Date.now() + UUID prefix).
+	const suffix = `/${stagedBase}`.replaceAll("'", "''");
 	const sql = `SELECT a.ROWID AS attachment_id, a.transfer_state, m.is_sent, m.error
-		FROM attachment a
-		LEFT JOIN message_attachment_join j ON j.attachment_id = a.ROWID
-		LEFT JOIN message m ON m.ROWID = j.message_id
-		WHERE a.filename LIKE '%${stagedBase.replace(/'/g, "''")}'
-		ORDER BY a.ROWID DESC
-		LIMIT 1;`;
+ FROM attachment a JOIN message_attachment_join j ON j.attachment_id=a.ROWID
+ JOIN message m ON m.ROWID=j.message_id JOIN chat_message_join cm ON cm.message_id=m.ROWID
+ JOIN chat c ON c.ROWID=cm.chat_id
+ WHERE m.is_from_me=1 AND c.guid='${chatGuid.replaceAll("'", "''")}'
+ AND substr(a.filename,-length('${suffix}'))='${suffix}' ORDER BY a.ROWID DESC LIMIT 2;`;
 
 	const deadline = Date.now() + timeoutMs;
 	let last: AttachmentStatus = { attachmentId: null, transferState: null, isSent: null, error: null };
@@ -182,7 +180,7 @@ async function verifyAttachmentSent(
 		try {
 			const { stdout } = await execFileAsync("sqlite3", ["-json", dbPath, sql], { timeout: 5_000 });
 			const rows = stdout.trim() ? (JSON.parse(stdout) as Array<Record<string, number | null>>) : [];
-			const row = rows[0];
+			const row = rows.length === 1 ? rows[0] : undefined;
 			if (row) {
 				last = {
 					attachmentId: (row.attachment_id as number) ?? null,
@@ -191,7 +189,7 @@ async function verifyAttachmentSent(
 					error: (row.error as number) ?? null,
 				};
 				// transfer_state: 5 = transferred, 6 = failed, other = in-progress/pending
-				if (last.transferState === 5 && last.isSent === 1) {
+				if (last.transferState === 5 && last.isSent === 1 && last.error === 0) {
 					return {
 						ok: true,
 						detail: `attachment_id=${last.attachmentId} transfer_state=5 is_sent=1`,
@@ -276,334 +274,34 @@ end tell`;
 	}
 }
 
-// ── Failure classification & chat.db verification ─────────────────────────────
-
-export type { DeliveryFailureKind };
-
-const PRE_SEND_NODE_CODES = new Set(["ENOENT", "EACCES", "EAGAIN", "ENOMEM", "EMFILE", "ENFILE"]);
-// LaunchServices / AppleEvents errors thrown before Messages.app accepts a send.
-const PRE_SEND_APPLESCRIPT_CODES = new Set([
-	-10827, -10810, -10811, -10813, -10814, -10822, -10823, -600, -1743, -1708,
-]);
-
+// A failed execFile message includes the full script and user-controlled body.
+// Only the subprocess's own diagnostic can identify a launch failure.
+const SPAWN_ERRORS = new Set(["ENOENT", "EACCES", "EAGAIN", "ENOMEM", "EMFILE", "ENFILE"]);
 export function classifySendError(error: unknown): {
 	kind: DeliveryFailureKind;
-	message: string;
-	stagedName?: string;
 	maxAttempts?: number;
+	stagedName?: string;
 } {
 	const meta = readDeliveryErrorMeta(error);
-	const record =
-		error && typeof error === "object"
-			? (error as { code?: unknown; killed?: unknown; stderr?: unknown })
-			: {};
-	const message = error instanceof Error ? error.message : String(error);
-	const stderr = typeof record.stderr === "string" ? record.stderr : "";
-	const detail = [typeof record.code === "string" ? record.code : "", message, stderr]
-		.filter(Boolean)
-		.join(" ");
-	if (meta?.kind) {
-		return {
-			kind: meta.kind,
-			message,
-			...(meta.stagedName ? { stagedName: meta.stagedName } : {}),
-			...(meta.maxAttempts !== undefined ? { maxAttempts: meta.maxAttempts } : {}),
-		};
+	if (meta?.kind) return { ...meta, kind: meta.kind };
+	return { kind: "uncertain" };
+}
+
+async function sendScript(script: string, stagedName?: string) {
+	try {
+		await execFileAsync("osascript", ["-e", script], { timeout: SCRIPT_TIMEOUT_MS });
+	} catch (error) {
+		const result = error as NodeJS.ErrnoException & { stderr?: string; killed?: boolean; signal?: string };
+		const spawnFailed = result?.syscall === "spawn osascript" && SPAWN_ERRORS.has(result.code ?? "");
+		const launchFailed =
+			typeof result?.stderr === "string" &&
+			/\(-(10827|10810|10811|10813|10814|10822|10823|1743)\)\s*$/.test(result.stderr);
+		const safe = !result?.killed && !result?.signal && (spawnFailed || launchFailed);
+		throw tagDeliveryError(error, {
+			kind: safe ? "pre_send" : "uncertain",
+			...(stagedName ? { stagedName } : {}),
+		});
 	}
-	if (!record.killed && typeof record.code === "string" && PRE_SEND_NODE_CODES.has(record.code)) {
-		return {
-			kind: "pre_send",
-			message,
-			...(meta?.stagedName ? { stagedName: meta.stagedName } : {}),
-			...(meta?.maxAttempts !== undefined ? { maxAttempts: meta.maxAttempts } : {}),
-		};
-	}
-	if (!record.killed) {
-		for (const match of detail.matchAll(/\((-?\d+)\)|(?:error|number|Code=)\s*(-?\d+)\b/gi)) {
-			const code = Number(match[1] ?? match[2]);
-			if (!Number.isSafeInteger(code)) continue;
-			if (PRE_SEND_APPLESCRIPT_CODES.has(code) || (code >= -10669 && code <= -10660)) {
-				return {
-					kind: "pre_send",
-					message,
-					...(meta?.stagedName ? { stagedName: meta.stagedName } : {}),
-					...(meta?.maxAttempts !== undefined ? { maxAttempts: meta.maxAttempts } : {}),
-				};
-			}
-			if (code === -1728) {
-				return {
-					kind: "pre_send",
-					message,
-					maxAttempts: meta?.maxAttempts ?? 3,
-					...(meta?.stagedName ? { stagedName: meta.stagedName } : {}),
-				};
-			}
-		}
-	}
-	return {
-		kind: "uncertain",
-		message,
-		...(meta?.stagedName ? { stagedName: meta.stagedName } : {}),
-		...(meta?.maxAttempts !== undefined ? { maxAttempts: meta.maxAttempts } : {}),
-	};
-}
-
-export function normalizeOutgoingText(text: string): string {
-	return text.replace(/\0/g, "\uFFFD").replaceAll("\uFFFC", "").replace(/\r\n?/g, "\n").trim();
-}
-
-export type VerifyOutcome =
-	| { outcome: "sent"; matchedRowId: number; matchedAttachmentId?: number }
-	| { outcome: "pending"; reason: string }
-	| { outcome: "unsent" }
-	| { outcome: "ambiguous"; reason: string };
-
-export interface DeliveryInspector {
-	baseline(): { messageRowId: number; attachmentRowId: number };
-	verifyText(input: {
-		chatGuid: string;
-		text: string;
-		baselineRowId: number;
-		richMarkdown?: boolean;
-		claimedRowIds: ReadonlySet<number>;
-		reservedUnclaimedCount: number;
-	}): VerifyOutcome;
-	verifyAttachment(input: {
-		chatGuid: string;
-		filePath: string;
-		baselineRowId: number;
-		baselineAttachmentId?: number;
-		stagedName?: string;
-		claimedRowIds: ReadonlySet<number>;
-		claimedAttachmentIds: ReadonlySet<number>;
-		reservedUnclaimedCount: number;
-	}): VerifyOutcome;
-	close(): void;
-}
-
-function tableColumns(db: Database.Database, table: string): Set<string> {
-	const rows = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-	return new Set(rows.map((row) => row.name));
-}
-
-export function openDeliveryInspector(dbPath: string): DeliveryInspector {
-	const db = new Database(dbPath, { readonly: true, fileMustExist: true });
-	const messageCols = tableColumns(db, "message");
-	const attachmentCols = tableColumns(db, "attachment");
-	const hasIsSent = messageCols.has("is_sent");
-	const hasError = messageCols.has("error");
-	const hasReaction = messageCols.has("associated_message_type");
-	const hasAttachmentsFlag = messageCols.has("cache_has_attachments");
-	const hasTransferState = attachmentCols.has("transfer_state");
-	const hasTransferName = attachmentCols.has("transfer_name");
-
-	const selectMessageCols = [
-		"m.ROWID AS rowid",
-		"m.text AS text",
-		"m.attributedBody AS attributedBody",
-		hasIsSent ? "COALESCE(m.is_sent, 1) AS isSent" : "1 AS isSent",
-		hasError ? "COALESCE(m.error, 0) AS error" : "0 AS error",
-		hasReaction ? "COALESCE(m.associated_message_type, 0) AS reaction" : "0 AS reaction",
-		hasAttachmentsFlag ? "COALESCE(m.cache_has_attachments, 0) AS hasAttachments" : "0 AS hasAttachments",
-		"c.guid AS chatGuid",
-		"(SELECT COUNT(*) FROM message_attachment_join maj WHERE maj.message_id = m.ROWID) AS attachmentCount",
-	].join(", ");
-
-	const selectAttachmentCols = [
-		"m.ROWID AS messageRowId",
-		"a.ROWID AS attachmentId",
-		"a.filename AS filename",
-		hasTransferName ? "a.transfer_name AS transferName" : "NULL AS transferName",
-		hasTransferState ? "COALESCE(a.transfer_state, 5) AS transferState" : "5 AS transferState",
-		hasIsSent ? "COALESCE(m.is_sent, 1) AS isSent" : "1 AS isSent",
-		hasError ? "COALESCE(m.error, 0) AS error" : "0 AS error",
-		"c.guid AS chatGuid",
-	].join(", ");
-
-	return {
-		baseline() {
-			const message = db.prepare("SELECT COALESCE(MAX(ROWID), 0) AS value FROM message").get() as {
-				value: number;
-			};
-			const attachment = db.prepare("SELECT COALESCE(MAX(ROWID), 0) AS value FROM attachment").get() as {
-				value: number;
-			};
-			return { messageRowId: message.value, attachmentRowId: attachment.value };
-		},
-		verifyText(input) {
-			const rows = db
-				.prepare(
-					`SELECT ${selectMessageCols}
-					FROM message m
-					LEFT JOIN chat_message_join j ON j.message_id = m.ROWID
-					LEFT JOIN chat c ON c.ROWID = j.chat_id
-					WHERE m.is_from_me = 1 AND m.ROWID > ?
-					ORDER BY m.ROWID ASC`,
-				)
-				.all(input.baselineRowId) as {
-				rowid: number;
-				text: string | null;
-				attributedBody: Buffer | null;
-				isSent: number;
-				error: number;
-				reaction: number;
-				hasAttachments: number;
-				chatGuid: string | null;
-				attachmentCount: number;
-			}[];
-
-			const candidates = new Set([normalizeOutgoingText(input.text)]);
-			if (input.richMarkdown) {
-				const stripped = normalizeOutgoingText(stripRichMarkdown(input.text));
-				if (stripped) candidates.add(stripped);
-			}
-
-			const sentRows: number[] = [];
-			const inFlightRows: number[] = [];
-			for (const row of rows) {
-				if (row.reaction !== 0) continue;
-				if (!row.chatGuid) return { outcome: "pending", reason: "incomplete_outgoing_row" };
-				if (row.chatGuid !== input.chatGuid) continue;
-				if (input.claimedRowIds.has(row.rowid)) continue;
-				if (
-					row.text === null &&
-					(!row.attributedBody || row.attributedBody.length === 0) &&
-					row.hasAttachments === 0 &&
-					row.attachmentCount === 0
-				) {
-					return { outcome: "pending", reason: "incomplete_outgoing_row" };
-				}
-				const decoded = decodeMessageText(row);
-				if (decoded.unparseable && row.attachmentCount === 0) {
-					return { outcome: "ambiguous", reason: "unparseable_attributed_body" };
-				}
-				const normalized = normalizeOutgoingText(decoded.text);
-				if (!normalized || !candidates.has(normalized)) continue;
-				if (row.isSent === 1 && row.error === 0) sentRows.push(row.rowid);
-				else if (row.isSent === 0 && row.error === 0) inFlightRows.push(row.rowid);
-			}
-
-			if (input.reservedUnclaimedCount > 0) {
-				if (sentRows.length > input.reservedUnclaimedCount) {
-					return { outcome: "sent", matchedRowId: sentRows[input.reservedUnclaimedCount] };
-				}
-				if (sentRows.length > 0 || inFlightRows.length > 0) {
-					return { outcome: "ambiguous", reason: "duplicate_text_overlap" };
-				}
-				return { outcome: "unsent" };
-			}
-			if (sentRows.length > 0) return { outcome: "sent", matchedRowId: sentRows[0] };
-			if (inFlightRows.length > 0) return { outcome: "pending", reason: "messages_in_flight" };
-			return { outcome: "unsent" };
-		},
-		verifyAttachment(input) {
-			const incompleteRows = db
-				.prepare(
-					`SELECT ${selectMessageCols}
-					FROM message m
-					LEFT JOIN chat_message_join j ON j.message_id = m.ROWID
-					LEFT JOIN chat c ON c.ROWID = j.chat_id
-					WHERE m.is_from_me = 1 AND m.ROWID > ?
-					ORDER BY m.ROWID ASC`,
-				)
-				.all(input.baselineRowId) as {
-				rowid: number;
-				reaction: number;
-				hasAttachments: number;
-				chatGuid: string | null;
-				attachmentCount: number;
-			}[];
-			for (const row of incompleteRows) {
-				if (row.reaction !== 0) continue;
-				if (!row.chatGuid) return { outcome: "pending", reason: "incomplete_attachment_row" };
-				if (row.chatGuid === input.chatGuid && row.hasAttachments !== 0 && row.attachmentCount === 0) {
-					return { outcome: "pending", reason: "incomplete_attachment_row" };
-				}
-			}
-
-			const baselineAttId = input.baselineAttachmentId ?? 0;
-			const rows = db
-				.prepare(
-					`SELECT ${selectAttachmentCols}
-					FROM message m
-					JOIN message_attachment_join maj ON maj.message_id = m.ROWID
-					JOIN attachment a ON a.ROWID = maj.attachment_id
-					LEFT JOIN chat_message_join j ON j.message_id = m.ROWID
-					LEFT JOIN chat c ON c.ROWID = j.chat_id
-					WHERE m.is_from_me = 1 AND (m.ROWID > ? OR a.ROWID > ?)
-					ORDER BY a.ROWID ASC`,
-				)
-				.all(input.baselineRowId, baselineAttId) as {
-				messageRowId: number;
-				attachmentId: number;
-				filename: string | null;
-				transferName: string | null;
-				transferState: number;
-				isSent: number;
-				error: number;
-				chatGuid: string | null;
-			}[];
-
-			const originalName = basename(input.filePath);
-			const stagedSuffix = `-${sanitizedAttachmentName(input.filePath)}`;
-			const matchesName = (filename: string | null, transferName: string | null) => {
-				const fileBase = filename ? basename(filename) : "";
-				if (input.stagedName) {
-					return fileBase === input.stagedName || transferName === input.stagedName;
-				}
-				return (
-					fileBase === originalName ||
-					transferName === originalName ||
-					fileBase.endsWith(stagedSuffix) ||
-					(transferName?.endsWith(stagedSuffix) ?? false)
-				);
-			};
-
-			const sentRows: { messageRowId: number; attachmentId: number }[] = [];
-			const inFlightRows: { messageRowId: number; attachmentId: number }[] = [];
-			for (const row of rows) {
-				if (row.chatGuid !== input.chatGuid) continue;
-				if (input.claimedRowIds.has(row.messageRowId) || input.claimedAttachmentIds.has(row.attachmentId))
-					continue;
-				if (!matchesName(row.filename, row.transferName)) continue;
-				if (row.transferState === 5 && row.isSent === 1 && row.error === 0) {
-					sentRows.push({ messageRowId: row.messageRowId, attachmentId: row.attachmentId });
-				} else if (row.transferState !== 6 && row.error === 0) {
-					inFlightRows.push({ messageRowId: row.messageRowId, attachmentId: row.attachmentId });
-				}
-			}
-
-			const effectiveReserved = input.stagedName ? 0 : input.reservedUnclaimedCount;
-			if (effectiveReserved > 0) {
-				if (sentRows.length > effectiveReserved) {
-					const match = sentRows[effectiveReserved];
-					return {
-						outcome: "sent",
-						matchedRowId: match.messageRowId,
-						matchedAttachmentId: match.attachmentId,
-					};
-				}
-				if (sentRows.length > 0 || inFlightRows.length > 0) {
-					return { outcome: "ambiguous", reason: "duplicate_attachment_overlap" };
-				}
-				return { outcome: "unsent" };
-			}
-			if (sentRows.length > 0) {
-				return {
-					outcome: "sent",
-					matchedRowId: sentRows[0].messageRowId,
-					matchedAttachmentId: sentRows[0].attachmentId,
-				};
-			}
-			if (inFlightRows.length > 0) {
-				return { outcome: "pending", reason: "attachment_transfer_in_progress" };
-			}
-			return { outcome: "unsent" };
-		},
-		close() {
-			db.close();
-		},
-	};
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -631,7 +329,7 @@ export function createMessageSender(
 				return;
 			}
 			const script = buildSendScript(chatGuid, text);
-			await execFileAsync("osascript", ["-e", script], { timeout: SCRIPT_TIMEOUT_MS });
+			await sendScript(script);
 			console.log(
 				`[send] sent to ${chatGuid} mode=${mode} duration_ms=${Date.now() - startTime}: "${text.substring(0, 60)}"`,
 			);
@@ -657,21 +355,18 @@ export function createMessageSender(
 
 			try {
 				const script = buildSendAttachmentScript(chatGuid, stagedPath);
-				try {
-					await execFileAsync("osascript", ["-e", script], { timeout: SCRIPT_TIMEOUT_MS });
-				} catch (error) {
-					throw tagDeliveryError(error, { stagedName });
-				}
+				await sendScript(script, stagedName);
 
-				const status = await verifyAttachmentSent(stagedPath, ATTACHMENT_VERIFY_TIMEOUT_MS, dbPath);
+				const status = await verifyAttachmentSent(stagedPath, chatGuid, ATTACHMENT_VERIFY_TIMEOUT_MS, dbPath);
 				if (!status.ok) {
+					// A timeout, a missing row or a message error alone never authorizes a resend.
+					// State 6 is a terminal rejection only for this attempt's unique staged copy.
 					const confirmedUnsent =
-						status.transferState === 6 ||
-						(status.error !== null && status.error !== 0 && status.isSent === 0);
+						staged && status.attachmentId !== null && status.transferState === 6 && status.isSent === 0;
 					throw tagDeliveryError(new Error(`attachment send failed for ${origName}: ${status.detail}`), {
 						kind: confirmedUnsent ? "pre_send" : "uncertain",
 						stagedName,
-						...(status.transferState === 6 ? { maxAttempts: 3 } : {}),
+						...(confirmedUnsent ? { maxAttempts: 3 } : {}),
 					});
 				}
 				console.log(

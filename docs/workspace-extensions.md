@@ -96,12 +96,13 @@ silently recreated.
 
 Commit business changes and `ScheduledOutbox.items` together (`chatGuid`,
 `requestId`, `text` and/or `filePath`). The host reuses its direct-send receipts
-and passive chat records. The destination must be reply-enabled. Confirmed-unsent
-items (pre-delivery transport errors or `chat.db`-verified unsent attempts)
-enter `retrying` and drain automatically in per-chat order with backoff across
-restarts; unverifiable `unknown` effects are never replayed automatically, and a
-queued item is not proof of delivery. Keep credentials out of `settings.json`;
-the schedule view does not show extension configuration.
+and passive chat records. The destination must be reply-enabled. Use a stable
+request ID. Admission creates a native `imessage.delivery` background task
+atomically with the receipt. Keep attachment paths readable and unchanged
+until delivery settles. A confirmed failure sleeps with backoff across
+restarts. A timeout or missing Messages row leaves an uncertain result and
+never triggers a resend. `retrying` means the task still owns delivery.
+Keep credentials out of `settings.json`. The schedule view omits extension configuration.
 
 ## One-off runs through the same scheduler
 

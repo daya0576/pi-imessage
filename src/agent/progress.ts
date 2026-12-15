@@ -16,8 +16,8 @@ import { isReplyEnabled, readSettings } from "../config/settings.ts";
 import { interimText } from "../extensions/final-text.ts";
 import type { MessageSender } from "../transport/send.ts";
 import { Chats, interimEnabled, progressEnabled } from "./chats.ts";
-import { hasQueuedRetriesInChat } from "./delivery-recovery.ts";
-import { deliverDirect } from "./direct-send.ts";
+import { DELIVERY_KIND } from "./delivery-recovery.ts";
+import { sendNotice } from "./direct-send.ts";
 import { argumentSummary, commandPreview, formatProgress, type ProgressEvent } from "./progress-format.ts";
 import { Runs } from "./run.ts";
 
@@ -90,7 +90,6 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 			conversationId = conversation.owner.conversationId;
 		}
 		if (!isReplyEnabled(settings, chatGuid) || !progressEnabled(settings, chats, chatGuid)) return;
-		if (await hasQueuedRetriesInChat(harness, chatGuid, BACKGROUND_CONTEXT)) return;
 		const tool = await calledTool(harness, task);
 		if (tool?.name === "read" && (await attachmentPath(workingDir, tool.arguments.path))) return;
 		const request: ProgressEvent = tool
@@ -107,12 +106,7 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 		notice.chatGuid = chatGuid;
 		notice.request = request;
 		const text = formatProgress(request);
-		const receipt = await deliverDirect(
-			harness,
-			{ chatGuid, requestId: `progress:${task.id}`, text },
-			sender,
-			{ ephemeral: true, recordInChat: false },
-		);
+		const receipt = await sendNotice(harness, { chatGuid, requestId: `progress:${task.id}`, text }, sender);
 		if (receipt.textStatus === "unknown") console.warn("Progress delivery unknown", task.id, chatGuid);
 	}
 	/** The model's own words between tool calls, sent before that call's notices. */
@@ -128,13 +122,7 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 		)?.chatGuid;
 		if (!chatGuid || !isReplyEnabled(settings, chatGuid) || !interimEnabled(settings, chats, chatGuid))
 			return;
-		if (await hasQueuedRetriesInChat(harness, chatGuid, BACKGROUND_CONTEXT)) return;
-		const receipt = await deliverDirect(
-			harness,
-			{ chatGuid, requestId: `interim:${entry.id}`, text },
-			sender,
-			{ ephemeral: true, recordInChat: false },
-		);
+		const receipt = await sendNotice(harness, { chatGuid, requestId: `interim:${entry.id}`, text }, sender);
 		if (receipt.textStatus === "unknown") console.warn("Interim delivery unknown", entry.id, chatGuid);
 	}
 	async function settled(task: TaskRecord<JsonValue, JsonValue, JsonValue>, notice: Notice, elapsed: number) {
@@ -143,7 +131,6 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 		const chats = (await harness.snapshot(Chats, BACKGROUND_CONTEXT))?.items ?? [];
 		if (!isReplyEnabled(settings, notice.chatGuid) || !progressEnabled(settings, chats, notice.chatGuid))
 			return;
-		if (await hasQueuedRetriesInChat(harness, notice.chatGuid, BACKGROUND_CONTEXT)) return;
 		const outcome = task.state.outcome;
 		let success = outcome.status === "completed";
 		if (success && task.kind === "pi.tool" && outcome.status === "completed") {
@@ -161,7 +148,7 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 			success = message?.role === "toolResult" && !message.isError;
 		}
 		const text = formatProgress({ ...notice.request, phase: "response", success, elapsedMs: elapsed });
-		const receipt = await deliverDirect(
+		const receipt = await sendNotice(
 			harness,
 			{
 				chatGuid: notice.chatGuid,
@@ -169,7 +156,6 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 				text,
 			},
 			sender,
-			{ ephemeral: true, recordInChat: false },
 		);
 		if (receipt.textStatus === "unknown")
 			console.warn("Progress completion delivery unknown", task.id, notice.chatGuid);
@@ -187,7 +173,12 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 					});
 			}
 			for (const change of changes) {
-				if (change.type !== "task" || change.value.kind === "pi.generation") continue;
+				if (
+					change.type !== "task" ||
+					change.value.kind === "pi.generation" ||
+					change.value.kind === DELIVERY_KIND
+				)
+					continue;
 				const task = change.value;
 				if (task.state.status === "terminal") {
 					seen.delete(task.id);

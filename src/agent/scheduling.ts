@@ -371,7 +371,9 @@ export async function deliverScheduled(
 		await send(item);
 		await harness.commit(async (tx) => {
 			const outbox = await tx.doc(ScheduledOutbox);
-			outbox.items = outbox.items.filter((queued) => queued.requestId !== item.requestId);
+			outbox.items = outbox.items.filter(
+				(queued) => queued.requestId !== item.requestId || queued.chatGuid !== item.chatGuid,
+			);
 		}, BACKGROUND_CONTEXT);
 	}
 }
