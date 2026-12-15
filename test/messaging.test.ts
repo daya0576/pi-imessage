@@ -645,6 +645,49 @@ it("holds a failed attachment row, delivers saved work and retries admission aft
 		["iMessage;-;dm", "saved while blocked"],
 		["iMessage;-;dm", "image received"],
 	]);
+
+	// A permanently untransferred imagent TemporaryItems attachment with U+FFFC placeholder skips after the grace window.
+	let now = 1_700_000_000_000;
+	vi.spyOn(Date, "now").mockImplementation(() => now);
+	const untransferredRowid = insert("untransferred", "\uFFFC");
+	database.prepare("UPDATE message SET cache_has_attachments=1 WHERE ROWID=?").run(untransferredRowid);
+	const missingAttachmentId = Number(
+		database
+			.prepare("INSERT INTO attachment VALUES (?)")
+			.run(join(directory, "imagent-temporary-missing.png")).lastInsertRowid,
+	);
+	database
+		.prepare("INSERT INTO message_attachment_join VALUES (?,?)")
+		.run(untransferredRowid, missingAttachmentId);
+	const afterRowid = insert("after-untransferred", "next message");
+	await expect(service.poll()).rejects.toMatchObject({ code: "ENOENT" });
+	expect((await service.harness.snapshot(WatchCursor, BACKGROUND_CONTEXT))?.rowid).toBe(rowid);
+	faux.setResponses([fauxAssistantMessage("recovered after skip")]);
+	now += 20_000;
+	await service.poll();
+	expect(console.warn).toHaveBeenCalledWith(
+		expect.any(String),
+		"Messages row skipped",
+		expect.objectContaining({
+			reason: "unreadable-attachments",
+			guid: "untransferred",
+			textChars: 0,
+			attachmentRows: 1,
+			attachments: 0,
+			waitedMs: 20_000,
+		}),
+	);
+	await vi.waitFor(() => expect(faux.state.callCount).toBe(3));
+	await vi.waitFor(async () => {
+		await service?.poll();
+		expect(send).toHaveBeenCalledTimes(3);
+	});
+	expect((await service.harness.snapshot(WatchCursor, BACKGROUND_CONTEXT))?.rowid).toBe(afterRowid);
+	expect(textCalls()).toEqual([
+		["iMessage;-;dm", "saved while blocked"],
+		["iMessage;-;dm", "image received"],
+		["iMessage;-;dm", "recovered after skip"],
+	]);
 });
 
 // #33 Phase 2: the automatic host must use saved reply receipts, not regenerate the answer.
@@ -955,7 +998,7 @@ it("does not advance its local cursor when admission or cursor persistence fails
 		const lateAttachmentRowid = Number(
 			database
 				.prepare("INSERT INTO message(guid,text,cache_has_attachments) VALUES (?,?,1)")
-				.run("late-att-guid", "with photo").lastInsertRowid,
+				.run("late-att-guid", "\uFFFCwith photo").lastInsertRowid,
 		);
 		database.prepare("INSERT INTO chat_message_join VALUES (?,?)").run(lateAttachmentRowid, 1);
 		await watcher.poll();
@@ -970,7 +1013,11 @@ it("does not advance its local cursor when admission or cursor persistence fails
 		await watcher.poll();
 		expect(watcher.cursor).toBe(lateAttachmentRowid);
 		expect(accept).toHaveBeenLastCalledWith(
-			expect.objectContaining({ guid: "late-att-guid", attachments: ["/tmp/late.jpg"] }),
+			expect.objectContaining({
+				guid: "late-att-guid",
+				text: "with photo",
+				attachments: ["/tmp/late.jpg"],
+			}),
 		);
 
 		// Permanently unlinked or empty rows time out and skip so later messages are never stranded.
