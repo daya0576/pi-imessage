@@ -97,8 +97,13 @@ without IDs, with bounded argument summaries and screened path/search-query
 previews. Raw outputs, commands, prompts and document contents stay local.
 Known credential indicators are redacted; arbitrary user-authored secrets cannot
 be guaranteed detectable. Missing or false keeps final-only delivery. The setting
-is reread for each notice; old tasks and unknown sends are not replayed
-. `/verbose on|off` in a chat
+is reread for each notice; old tasks, ephemeral progress/interim notices, and
+unverifiable `unknown` sends are not replayed, and new ephemeral notices are
+suppressed for a chat while it has queued `retrying` deliveries. User-visible
+final replies, `ScheduledOutbox` items (text and attachments), command replies,
+and explicit `send_message` items that fail before delivery or are verified
+unsent in `chat.db` enter `retrying` and drain automatically in per-chat order
+across restarts. `/verbose on|off` in a chat
 overrides this default for that chat only and `/verbose default` removes the
 override.
 

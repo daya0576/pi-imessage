@@ -29,8 +29,35 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 const DEFAULT_RICH_TEXT_OPTIONS = { markdown: true } as const;
 
-export interface RichTextOptions {
-	markdown?: boolean;
+export type DeliveryFailureKind = "pre_send" | "permanent" | "uncertain";
+
+export interface DeliveryErrorMeta {
+	kind?: DeliveryFailureKind;
+	stagedName?: string;
+	maxAttempts?: number;
+}
+
+const DELIVERY_META = Symbol("pi-imessage.delivery-meta");
+
+type TaggedError = Error & { [DELIVERY_META]?: DeliveryErrorMeta };
+
+export function tagDeliveryError<T>(error: T, meta: DeliveryErrorMeta): T {
+	if (error instanceof Error) {
+		const existing = (error as TaggedError)[DELIVERY_META];
+		(error as TaggedError)[DELIVERY_META] = { ...existing, ...meta };
+	}
+	return error;
+}
+
+export function readDeliveryErrorMeta(error: unknown): DeliveryErrorMeta | undefined {
+	if (error instanceof Error) return (error as TaggedError)[DELIVERY_META];
+	return undefined;
+}
+
+export function stripRichMarkdown(text: string): string {
+	return parseMarkdownToSpans(text)
+		.map((span) => span.text)
+		.join("");
 }
 
 interface Span {
@@ -108,6 +135,10 @@ pb.setData(rtf, forType: .rtf)
 pb.setString(attr.string, forType: .string)
 print("OK")
 `;
+
+export interface RichTextOptions {
+	markdown?: boolean;
+}
 
 function recipientFromChatGuid(chatGuid: string): string {
 	return chatGuid.split(";").pop() ?? chatGuid;
@@ -198,12 +229,23 @@ export function sendRichTextMessage(
 		const parts = chatGuid.split(";");
 		const isGroup = parts[1] === "+";
 		if (isGroup) {
-			throw new Error("Rich-text sending is currently only supported for direct-message chats");
+			throw tagDeliveryError(
+				new Error("Rich-text sending is currently only supported for direct-message chats"),
+				{ kind: "permanent" },
+			);
 		}
 		const recipient = recipientFromChatGuid(chatGuid);
-		await copyRichTextToClipboard(text, resolvedOptions);
-		await openConversation(recipient);
-		await pasteAndSend();
+		try {
+			await copyRichTextToClipboard(text, resolvedOptions);
+		} catch (error) {
+			throw tagDeliveryError(error, { kind: "pre_send" });
+		}
+		try {
+			await openConversation(recipient);
+			await pasteAndSend();
+		} catch (error) {
+			throw tagDeliveryError(error, { kind: "uncertain" });
+		}
 		console.log(`[send] sent rich text to ${chatGuid}: "${text.substring(0, 60)}"`);
 	});
 	// Release the transport turn on failure, without retrying a possibly completed send.

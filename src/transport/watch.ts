@@ -32,26 +32,49 @@ type Row = {
 const INCOMPLETE_GRACE_MS = 20_000;
 export const defaultDatabasePath = join(homedir(), "Library", "Messages", "chat.db");
 
-export function resolveMessageText(row: { text: string | null; attributedBody: Buffer | null }): string {
+export function decodeMessageText(row: { text: string | null; attributedBody: Buffer | null }): {
+	text: string;
+	unparseable: boolean;
+} {
 	// Messages inserts U+FFFC as an inline attachment placeholder; it is not user text.
 	const clean = (value: string) => value.replaceAll("\uFFFC", "").trim();
 	const direct = row.text ? clean(row.text) : "";
-	if (direct) return direct;
+	if (direct) return { text: direct, unparseable: false };
 	const blob = row.attributedBody;
-	if (!blob) return "";
+	if (!blob || blob.length === 0) return { text: "", unparseable: false };
 	const marker = blob.indexOf("NSString");
-	if (marker < 0) return "";
+	if (marker < 0) return { text: "", unparseable: true };
 	let position = blob.indexOf(0x2b, marker + 8) + 1;
-	if (position <= 0 || position >= blob.length) return "";
+	if (position <= 0 || position >= blob.length) return { text: "", unparseable: true };
 	let length = blob[position++];
-	if (length === 0x81) {
-		if (position + 2 > blob.length) return "";
-		length = blob.readUInt16LE(position);
-		position += 2;
+	if (length >= 0x80) {
+		if (length === 0x81) {
+			if (position + 2 > blob.length) return { text: "", unparseable: true };
+			length = blob.readUInt16LE(position);
+			position += 2;
+		} else if (length === 0x82) {
+			if (position + 4 > blob.length) return { text: "", unparseable: true };
+			length = blob.readUInt32LE(position);
+			position += 4;
+		} else if (length === 0x83) {
+			if (position + 8 > blob.length) return { text: "", unparseable: true };
+			const bigLength = blob.readBigUInt64LE(position);
+			position += 8;
+			if (bigLength > BigInt(blob.length - position)) return { text: "", unparseable: true };
+			length = Number(bigLength);
+		} else {
+			return { text: "", unparseable: true };
+		}
 	}
-	return position + length <= blob.length
-		? clean(blob.subarray(position, position + length).toString("utf8"))
-		: "";
+	if (position + length > blob.length) return { text: "", unparseable: true };
+	return {
+		text: clean(blob.subarray(position, position + length).toString("utf8")),
+		unparseable: false,
+	};
+}
+
+export function resolveMessageText(row: { text: string | null; attributedBody: Buffer | null }): string {
+	return decodeMessageText(row).text;
 }
 
 export function createWatcher(options: {

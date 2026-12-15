@@ -78,7 +78,10 @@ parallel UI log. The framework owns daily/interval cadence, non-overlap and reco
 defines no schedule of its own: chat context is bounded by Durable's thresholds
 against the window each model advertises. Workspace tasks own business policy and
 documents, and can commit their state and the generic outgoing item atomically.
-The host delivery poll uses existing direct-send receipts and passive chat records.
+The host delivery poll uses existing direct-send receipts, `chat.db`-backed
+verification for uncertain attempts, and passive chat records. Confirmed-unsent
+outbox items enter `retrying` and drain in per-chat order with backoff, while
+unverifiable `unknown` receipts are never blindly replayed.
 `web/schedules.ts` projects these native records, including latest-ten history.
 Daily slots and learning dates use the service machine's local timezone; the Web
 view uses the same timezone. Saved absolute deadlines survive restart.
@@ -105,7 +108,7 @@ Pi Durable Harness <--------> durable/pi.sqlite
         | final answer             +--> web/ (history and live state)
         v
 agent/deliver.ts
-  Record sending -> transport/send.ts -> record sent
+  Record baseline + sending -> transport/send.ts -> sent, retrying (pre-send / verified unsent), or unknown
                            |
                            v
                       Messages.app -> User

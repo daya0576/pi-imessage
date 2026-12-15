@@ -13,8 +13,9 @@ import {
 	WatchCursor,
 } from "./agent/chats.ts";
 import { compactionReply, isCommand, runCommand } from "./agent/commands.ts";
-import { deliverReplies, recoverSending, type SendText } from "./agent/deliver.ts";
-import { type DirectSendInput, deliverDirect } from "./agent/direct-send.ts";
+import { deliverReplies, drainPendingDeliveries, recoverSending, type SendText } from "./agent/deliver.ts";
+import { isReceiptTerminal } from "./agent/delivery-recovery.ts";
+import { type DirectSendInput, type DirectSendOptions, deliverDirect } from "./agent/direct-send.ts";
 import { openHarness } from "./agent/harness.ts";
 import { submitHealth } from "./agent/health.ts";
 import { openModels, readDefaults, requestSettings, withModelPolicy } from "./agent/models.ts";
@@ -34,7 +35,7 @@ import { webExtension } from "./extensions/web.ts";
 import { loadWorkspaceExtensions, workspaceExtension } from "./extensions/workspace.ts";
 import { archiveAttachments } from "./transport/attachments.ts";
 import { openHttpTransport } from "./transport/http.ts";
-import type { MessageSender } from "./transport/send.ts";
+import { type DeliveryInspector, type MessageSender, openDeliveryInspector } from "./transport/send.ts";
 import { createWatcher } from "./transport/watch.ts";
 import { startWeb } from "./web/server.ts";
 
@@ -71,6 +72,7 @@ export async function startService(
 	options: {
 		workingDir: string;
 		agentDir: string;
+		dbPath?: string;
 		runtime?: { models: Models; defaults: AgentDefaults };
 		/** Optional tool selection for isolated callers; rebuilt at startup and on /reload. */
 		extensions?: () => readonly Extension[] | Promise<readonly Extension[]>;
@@ -94,7 +96,10 @@ export async function startService(
 	const defaults = { ...runtime.defaults, model: { ...runtime.defaults.model } };
 	const browser = await createBrowser(options.workingDir, options.agentDir);
 	const codemode = createCodemode();
+	let inspector: DeliveryInspector | undefined;
 	const closeResources = async () => {
+		inspector?.close();
+		inspector = undefined;
 		await codemode.close();
 		await browser.close();
 	};
@@ -115,7 +120,25 @@ export async function startService(
 								if (!chatGuid) throw new Error("No destination chat for send_message");
 								return chatGuid;
 							},
-							send: (input) => service.sendDirect(input),
+							async send(input) {
+								let ephemeral = false;
+								if (input.taskId !== undefined) {
+									const task = await harness.getTask(input.taskId, BACKGROUND_CONTEXT);
+									const taskInput = task?.input;
+									ephemeral = Boolean(
+										!input.filePath &&
+											taskInput &&
+											typeof taskInput === "object" &&
+											!Array.isArray(taskInput) &&
+											taskInput.kind === "nested" &&
+											taskInput.progress === false &&
+											typeof taskInput.key === "string" &&
+											/^interim(?:[-:]|$)/.test(taskInput.key),
+									);
+								}
+								const { taskId: _taskId, ...directInput } = input;
+								return service.sendDirect(directInput, { ephemeral, recordInChat: !ephemeral });
+							},
 						}),
 					]
 				: []),
@@ -191,7 +214,8 @@ export async function startService(
 				throw new Error(`Missing extension for unfinished schedule: ${saved.id}`);
 		}
 		await scheduling.initialize(activeExtensions);
-		await recoverSending(harness);
+		inspector = options.dbPath ? openDeliveryInspector(options.dbPath) : undefined;
+		await recoverSending(harness, inspector);
 		progress = await startProgress(harness, options.workingDir, {
 			sendMessage: options.send,
 			sendAttachment: options.sendAttachment,
@@ -283,6 +307,7 @@ export async function startService(
 
 	let closed = false;
 	let closing: Promise<void> | undefined;
+	const retryState = { lastRetryAttemptAt: 0, cooldownUntil: 0, draining: false };
 	const operations = new Set<Promise<unknown>>();
 	function track<T>(run: () => Promise<T>): Promise<T> {
 		if (closed) return Promise.reject(new Error("Agent is closed"));
@@ -395,6 +420,14 @@ export async function startService(
 							harness,
 							{ chatGuid: snapshot.chatGuid, requestId: `command:${snapshot.guid}`, text },
 							{ sendMessage: options.send, sendAttachment: options.sendAttachment },
+							{
+								inspector,
+								recordInChat: false,
+								cooldownUntil: retryState.cooldownUntil,
+								onHostWidePreSend: () => {
+									retryState.cooldownUntil = Date.now() + 5_000;
+								},
+							},
 						);
 				};
 				// A long command (compaction) must not hold the watcher; its reply follows the task.
@@ -407,13 +440,26 @@ export async function startService(
 		 * Immediate tool sends bypass reply allowlists. What was attempted is recorded once in the chat
 		 * conversation, so a later reply there has its context.
 		 */
-		sendDirect(input: DirectSendInput) {
+		sendDirect(input: DirectSendInput, sendOptions: DirectSendOptions = {}) {
 			const snapshot = { ...input };
 			return track(async () => {
-				const receipt = await deliverDirect(harness, snapshot, {
-					sendMessage: options.send,
-					sendAttachment: options.sendAttachment,
-				});
+				const receipt = await deliverDirect(
+					harness,
+					snapshot,
+					{
+						sendMessage: options.send,
+						sendAttachment: options.sendAttachment,
+					},
+					{
+						...sendOptions,
+						inspector,
+						cooldownUntil: retryState.cooldownUntil,
+						onHostWidePreSend: () => {
+							retryState.cooldownUntil = Date.now() + 5_000;
+						},
+					},
+				);
+				if (sendOptions.recordInChat === false || !isReceiptTerminal(receipt)) return receipt;
 				const parts = [
 					receipt.textStatus === "sent" || receipt.textStatus === "unknown"
 						? `[sent message, ${receipt.textStatus}]\n${receipt.text}`
@@ -449,12 +495,29 @@ export async function startService(
 						await options.send(chatGuid, text, settings.richText);
 					},
 					(chatGuid) => isReplyEnabled(settings, chatGuid),
+					{
+						inspector,
+						richText: settings.richText,
+						cooldownUntil: retryState.cooldownUntil,
+						onHostWidePreSend: () => {
+							retryState.cooldownUntil = Date.now() + 5_000;
+						},
+					},
 				);
 				await deliverScheduled(
 					harness,
-					(input) => service.sendDirect(input),
+					(input) => service.sendDirect(input, { respectAllowlist: true, recordInChat: true }),
 					(chatGuid) => isReplyEnabled(settings, chatGuid),
 				);
+				await drainPendingDeliveries({
+					harness,
+					defaults,
+					sender: { sendMessage: options.send, sendAttachment: options.sendAttachment },
+					inspector,
+					enabled: (chatGuid) => isReplyEnabled(settings, chatGuid),
+					richText: settings.richText,
+					state: retryState,
+				});
 			});
 		},
 		close() {
@@ -570,9 +633,9 @@ export async function startMessaging(
 		start,
 		harness: service.harness,
 		health: service.health,
-		sendDirect(input: DirectSendInput) {
+		sendDirect(input: DirectSendInput, sendOptions?: DirectSendOptions) {
 			if (closed) return Promise.reject(new Error("Messaging is closed"));
-			return service.sendDirect(input);
+			return service.sendDirect(input, sendOptions);
 		},
 		poll,
 		close() {

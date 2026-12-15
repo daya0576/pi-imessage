@@ -16,6 +16,7 @@ import { isReplyEnabled, readSettings } from "../config/settings.ts";
 import { interimText } from "../extensions/final-text.ts";
 import type { MessageSender } from "../transport/send.ts";
 import { Chats, interimEnabled, progressEnabled } from "./chats.ts";
+import { hasQueuedRetriesInChat } from "./delivery-recovery.ts";
 import { deliverDirect } from "./direct-send.ts";
 import { argumentSummary, commandPreview, formatProgress, type ProgressEvent } from "./progress-format.ts";
 import { Runs } from "./run.ts";
@@ -89,6 +90,7 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 			conversationId = conversation.owner.conversationId;
 		}
 		if (!isReplyEnabled(settings, chatGuid) || !progressEnabled(settings, chats, chatGuid)) return;
+		if (await hasQueuedRetriesInChat(harness, chatGuid, BACKGROUND_CONTEXT)) return;
 		const tool = await calledTool(harness, task);
 		if (tool?.name === "read" && (await attachmentPath(workingDir, tool.arguments.path))) return;
 		const request: ProgressEvent = tool
@@ -109,6 +111,7 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 			harness,
 			{ chatGuid, requestId: `progress:${task.id}`, text },
 			sender,
+			{ ephemeral: true, recordInChat: false },
 		);
 		if (receipt.textStatus === "unknown") console.warn("Progress delivery unknown", task.id, chatGuid);
 	}
@@ -125,10 +128,12 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 		)?.chatGuid;
 		if (!chatGuid || !isReplyEnabled(settings, chatGuid) || !interimEnabled(settings, chats, chatGuid))
 			return;
+		if (await hasQueuedRetriesInChat(harness, chatGuid, BACKGROUND_CONTEXT)) return;
 		const receipt = await deliverDirect(
 			harness,
 			{ chatGuid, requestId: `interim:${entry.id}`, text },
 			sender,
+			{ ephemeral: true, recordInChat: false },
 		);
 		if (receipt.textStatus === "unknown") console.warn("Interim delivery unknown", entry.id, chatGuid);
 	}
@@ -138,6 +143,7 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 		const chats = (await harness.snapshot(Chats, BACKGROUND_CONTEXT))?.items ?? [];
 		if (!isReplyEnabled(settings, notice.chatGuid) || !progressEnabled(settings, chats, notice.chatGuid))
 			return;
+		if (await hasQueuedRetriesInChat(harness, notice.chatGuid, BACKGROUND_CONTEXT)) return;
 		const outcome = task.state.outcome;
 		let success = outcome.status === "completed";
 		if (success && task.kind === "pi.tool" && outcome.status === "completed") {
@@ -163,6 +169,7 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 				text,
 			},
 			sender,
+			{ ephemeral: true, recordInChat: false },
 		);
 		if (receipt.textStatus === "unknown")
 			console.warn("Progress completion delivery unknown", task.id, notice.chatGuid);

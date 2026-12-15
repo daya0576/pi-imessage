@@ -6,8 +6,19 @@ import {
 	UsageDoc,
 	type UsageState,
 } from "@earendil-works/pi-durable";
-import { DirectSends } from "../agent/direct-send.ts";
+import { type DirectSendReceipt, DirectSends } from "../agent/direct-send.ts";
 import { EXECUTION_KIND, RunRequests, Schedules } from "../agent/scheduling.ts";
+
+function scheduledDeliveryStatus(receipt: DirectSendReceipt): string | undefined {
+	const statuses = [receipt.textStatus, receipt.fileStatus].filter(
+		(status): status is NonNullable<typeof status> => status !== null,
+	);
+	if (statuses.includes("sending")) return "sending";
+	if (statuses.includes("retrying") || statuses.includes("not_attempted")) return "retrying";
+	if (statuses.includes("unknown")) return "unknown";
+	if (statuses.includes("sent")) return "sent";
+	return undefined;
+}
 
 function sumUsageTokens(usage: Readonly<UsageState>): number {
 	let total = 0;
@@ -91,7 +102,12 @@ export async function readSchedules(harness: Harness) {
 	]);
 	const items = schedules?.items ?? [];
 	const requestItems = (requests?.items ?? []).filter((item) => item.enabled);
-	const receipts = new Map((sends?.requests ?? []).map((item) => [item.requestId, item.textStatus]));
+	const receipts = new Map(
+		(sends?.requests ?? []).flatMap((item) => {
+			const status = scheduledDeliveryStatus(item);
+			return status ? [[item.requestId, status] as const] : [];
+		}),
+	);
 	const jobs = await harness.commit(async (tx) => {
 		const rows = [];
 		for (const schedule of items) {

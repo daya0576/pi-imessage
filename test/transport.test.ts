@@ -6,7 +6,8 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { main } from "../src/cli.ts";
 import { startApplication } from "../src/main.ts";
-import { createMessageSender } from "../src/transport/send.ts";
+import { classifySendError, createMessageSender } from "../src/transport/send.ts";
+import { decodeMessageText, resolveMessageText } from "../src/transport/watch.ts";
 
 // Fail closed: these tests must never execute Swift, AppleScript, open, or sqlite3.
 const { execute, fixture } = vi.hoisted(() => ({
@@ -192,4 +193,83 @@ it("keeps CLI archives separate from Messages staging and verifies transfers wit
 			await expect(access(path)).rejects.toMatchObject({ code: "ENOENT" });
 		});
 	expect(await readFile(filePath, "utf8")).toBe("local fixture");
+
+	// #delivery-recovery: classify pre-send vs uncertain errors, attachment tags, and 0x82 attributedBody.
+	expect(
+		classifySendError(new Error("execution error: An error of type -10827 has occurred. (-10827)")),
+	).toEqual({
+		kind: "pre_send",
+		message: "execution error: An error of type -10827 has occurred. (-10827)",
+	});
+	expect(classifySendError(new Error("Messages got an error: Can't get buddy. (-1728)"))).toMatchObject({
+		kind: "pre_send",
+		maxAttempts: 3,
+	});
+	expect(classifySendError(new Error("AppleEvent timed out. (-1712)"))).toMatchObject({ kind: "uncertain" });
+	expect(
+		classifySendError(Object.assign(new Error("spawn osascript ENOENT"), { code: "ENOENT" })),
+	).toMatchObject({
+		kind: "pre_send",
+	});
+
+	let failedAttachmentError: unknown;
+	try {
+		await options.sendAttachment("iMessage;+;group", filePath);
+	} catch (error) {
+		failedAttachmentError = error;
+	}
+	expect(classifySendError(failedAttachmentError)).toMatchObject({
+		kind: "pre_send",
+		maxAttempts: 3,
+		stagedName: expect.stringMatching(/report\.txt$/),
+	});
+
+	let now = Date.now();
+	vi.spyOn(Date, "now").mockImplementation(() => now);
+	execute.mockClear();
+	execute.mockImplementation(async (file) => {
+		if (file === "osascript") return { stdout: "", stderr: "" };
+		if (file === "sqlite3") {
+			now += 35_000;
+			return {
+				stdout: JSON.stringify([{ attachment_id: 9, transfer_state: 3, is_sent: 0, error: 0 }]),
+				stderr: "",
+			};
+		}
+		throw new Error(`Unexpected command: ${file}`);
+	});
+	let timeoutError: unknown;
+	const pendingTimeout = options.sendAttachment("iMessage;+;group", filePath).catch((error) => {
+		timeoutError = error;
+	});
+	await vi.waitFor(() =>
+		expect(execute).toHaveBeenCalledWith("sqlite3", expect.any(Array), expect.any(Object)),
+	);
+	await vi.advanceTimersByTimeAsync(500);
+	await pendingTimeout;
+	expect(classifySendError(timeoutError)).toMatchObject({
+		kind: "uncertain",
+		stagedName: expect.stringMatching(/report\.txt$/),
+	});
+
+	const largeText = "a".repeat(33_000);
+	const lenBuf = Buffer.allocUnsafe(4);
+	lenBuf.writeUInt32LE(largeText.length, 0);
+	const largeBlob = Buffer.concat([
+		Buffer.from("NSString+"),
+		Buffer.from([0x82]),
+		lenBuf,
+		Buffer.from(largeText),
+	]);
+	expect(decodeMessageText({ text: null, attributedBody: largeBlob })).toEqual({
+		text: largeText,
+		unparseable: false,
+	});
+	expect(resolveMessageText({ text: null, attributedBody: largeBlob })).toBe(largeText);
+	expect(
+		decodeMessageText({
+			text: null,
+			attributedBody: Buffer.concat([Buffer.from("NSString+"), Buffer.from([0x89, 0x01])]),
+		}),
+	).toEqual({ text: "", unparseable: true });
 });

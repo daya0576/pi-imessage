@@ -360,7 +360,7 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 	};
 }
 
-/** Reuse at-most-once direct-send receipts; never retry unknown external effects. */
+/** Reuse durable direct-send receipts; retry confirmed-unsent items in order. */
 export async function deliverScheduled(
 	harness: Harness,
 	send: (input: DirectSendInput) => Promise<DirectSendReceipt>,

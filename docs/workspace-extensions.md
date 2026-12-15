@@ -94,11 +94,14 @@ overlap. Reload never resets a saved absolute deadline: new cadence applies
 when computing the following slot. An explicitly aborted scheduler is not
 silently recreated.
 
-Commit business changes and `ScheduledOutbox.items` together, using a stable
-`requestId`. The host reuses its direct-send receipts and passive chat records.
-The destination must be reply-enabled. `sending`/`unknown` effects are never
-replayed automatically; a queued item is not proof of delivery. Keep credentials
-out of `settings.json`; the schedule view does not show extension configuration.
+Commit business changes and `ScheduledOutbox.items` together (`chatGuid`,
+`requestId`, `text` and/or `filePath`). The host reuses its direct-send receipts
+and passive chat records. The destination must be reply-enabled. Confirmed-unsent
+items (pre-delivery transport errors or `chat.db`-verified unsent attempts)
+enter `retrying` and drain automatically in per-chat order with backoff across
+restarts; unverifiable `unknown` effects are never replayed automatically, and a
+queued item is not proof of delivery. Keep credentials out of `settings.json`;
+the schedule view does not show extension configuration.
 
 ## One-off runs through the same scheduler
 
