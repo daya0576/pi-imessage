@@ -95,6 +95,16 @@ transfer rejections have a three-attempt limit. A missing row, a timeout or
 an interrupted `sending` stays `unknown`. No task is built from old receipts.
 Draft reconciliation precedes admission. Progress and interim sends are one-shot.
 
+Ordinary group chats use native steer at tool boundaries. At a final boundary,
+Durable can start another run before the delivery poll. Under ADR 0007 the
+next request sees unclaimed drafts and their source messages. Each draft
+needs an explicit `[[keep #ID]]` or `[[reply #ID]]` block. `[[reply new]]`
+adds a separate answer. A missing block can request one native `onYield`
+continuation per run. Queued user input takes precedence. Admission rechecks
+coverage in the delivery commit, strips the headers and saves the combined
+text in the delivery task. Incomplete answers remain held. This checks
+coverage by ID. The model still judges the meaning of corrections.
+
 `web/schedules.ts` projects these native records, including latest-ten history.
 Daily slots and learning dates use the service machine's local timezone; the Web
 view uses the same timezone. Saved absolute deadlines survive restart.

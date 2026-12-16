@@ -1,8 +1,16 @@
-import { defineDoc, type EntryId } from "@earendil-works/pi-durable";
+import {
+	AssistantEntry,
+	type ConversationId,
+	type Cursor,
+	defineDoc,
+	type EntryId,
+	type Tx,
+} from "@earendil-works/pi-durable";
+import { finalReplyText } from "../extensions/final-text.ts";
 
 export type DeliveryStatus = "sending" | "retrying" | "sent" | "unknown";
 export type DraftDisposition =
-	| { status: "held"; reason: "newer_input" }
+	| { status: "held"; reason: "newer_input" | "incomplete_reconciliation" }
 	| { status: "superseded"; replacement: EntryId }
 	| { status: "cancelled" };
 
@@ -28,3 +36,32 @@ export const Deliveries = defineDoc<{
 	initial: () => ({ answers: {} }),
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 64,
 });
+
+/** Withdraw unclaimed answers only. Admitted deliveries have their own durable receipts. */
+export async function cancelDrafts(tx: Tx, conversationId: ConversationId) {
+	const deliveries = await tx.doc(Deliveries, conversationId);
+	let cursor: Cursor | undefined;
+	do {
+		const page = await tx.scanEntries(
+			{ conversationId, ...(deliveries.scanned === undefined ? {} : { minEntryId: deliveries.scanned }) },
+			100,
+			cursor,
+		);
+		for (const entry of page.items) {
+			const key = String(entry.id);
+			if (
+				!AssistantEntry.is(entry) ||
+				!finalReplyText(entry.model?.[0]) ||
+				deliveries.answers[key] ||
+				deliveries.drafts?.[key]
+			)
+				continue;
+			deliveries.drafts ??= {};
+			deliveries.drafts[key] = { status: "cancelled" };
+		}
+		cursor = page.next;
+	} while (cursor);
+	const drafts = deliveries.drafts ?? {};
+	for (const [key, draft] of Object.entries(drafts))
+		if (draft.status === "held") drafts[key] = { status: "cancelled" };
+}

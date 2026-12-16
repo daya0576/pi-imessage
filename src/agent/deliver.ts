@@ -13,6 +13,7 @@ import type { MessageSender } from "../transport/send.ts";
 import { Chats } from "./chats.ts";
 import { type AdmitDelivery, firstReceipt } from "./delivery-recovery.ts";
 import { DirectSends } from "./direct-send.ts";
+import { groupReply } from "./reconcile.ts";
 import { Deliveries } from "./replies.ts";
 import { RUN_RECORD, Runs, runRecord } from "./run.ts";
 
@@ -80,14 +81,14 @@ async function deliverAnswer(
 	const { conversationId } = target;
 	const claim = await harness.commit(async (tx) => {
 		const entry = await tx.entry(AssistantEntry, answerId);
-		const text = finalReplyText(entry?.model?.[0]);
+		const original = finalReplyText(entry?.model?.[0]);
 		const deliveries = await tx.doc(Deliveries, conversationId);
 		const key = String(answerId);
 		const decided = () => {
 			if (deliveries.scanned === undefined || deliveries.scanned < answerId) deliveries.scanned = answerId;
 			return true;
 		};
-		if (!text || deliveries.answers[key] || deliveries.drafts?.[key]) return { decided: decided() };
+		if (!original || deliveries.answers[key] || deliveries.drafts?.[key]) return { decided: decided() };
 
 		// The owning Session serializes admission with this claim. Read committed native submissions,
 		// not arbitrary user entries: passive logs and /run continuation text are not new human input.
@@ -109,6 +110,23 @@ async function deliverAnswer(
 		}
 		// Do not overtake an earlier in-flight send in this chat.
 		if (Object.values(deliveries.answers).includes("sending")) return { decided: false };
+
+		const drafts = deliveries.drafts ?? {};
+		const held = Object.keys(drafts).filter((id) => drafts[id].status === "held" && Number(id) < answerId);
+		const group = target.chat === undefined && target.chatGuid.includes(";+;");
+		const pending = new Map<string, string>();
+		if (group) {
+			for (const id of held) {
+				const draft = await tx.entry(AssistantEntry, Number(id) as EntryId);
+				pending.set(id, finalReplyText(draft?.model?.[0]) ?? "");
+			}
+		}
+		const text = group ? groupReply(original, pending) : original;
+		if (!text) {
+			deliveries.drafts ??= {};
+			deliveries.drafts[key] = { status: "held", reason: "incomplete_reconciliation" };
+			return { decided: decided() };
+		}
 
 		// An identical interim in this turn may already have reached Messages.
 		const sends = (await tx.doc(DirectSends)).requests;
@@ -133,16 +151,14 @@ async function deliverAnswer(
 		// Wait for that send to settle instead of racing it.
 		if (echoed === "sending") return { decided: false };
 
-		// Finals are claimed in order, so the only earlier unsent ones are held drafts; this answer replaces them.
-		const drafts = deliveries.drafts ?? {};
-		for (const [previous, draft] of Object.entries(drafts))
-			if (draft.status === "held" && Number(previous) < answerId)
-				drafts[previous] = { status: "superseded", replacement: answerId };
+		// The replacement and its exact transport text become durable together.
+		for (const previous of held) drafts[previous] = { status: "superseded", replacement: answerId };
 		deliveries.answers[key] = echoed ?? "retrying";
 		const task = echoed
 			? undefined
 			: await admit(tx, {
 					kind: "reply",
+					...(text !== original ? { reconciledText: text } : {}),
 					conversationId,
 					answerId,
 					chatGuid: target.chatGuid,

@@ -22,6 +22,7 @@ import {
 	progressEnabled,
 	setChatSwitch,
 } from "./chats.ts";
+import { cancelDrafts } from "./replies.ts";
 import { activeRun, Runs, startRun } from "./run.ts";
 
 const help = [
@@ -163,6 +164,13 @@ export async function runCommand(options: {
 				await harness.waitForTask(current.taskId, BACKGROUND_CONTEXT);
 			}
 			await options.closeBrowsers?.(conversation.id);
+			if (chatGuid.includes(";+;")) {
+				await conversation.commit(async (tx) => {
+					const failure = (await tx.doc(LiveDoc, conversation.id)).runFailure;
+					if (failure?.reason === "aborted" && failure.inputs[0] === stopping.inputs[0])
+						await cancelDrafts(tx, conversation.id);
+				}, BACKGROUND_CONTEXT);
+			}
 			// A passive note gives Durable a boundary to place the queued messages.
 			await conversation.submit(
 				{
@@ -179,6 +187,8 @@ export async function runCommand(options: {
 		case "/new":
 			// The run task belongs to the chat conversation, so this abort stops it too.
 			await conversation.abort(BACKGROUND_CONTEXT);
+			if (chatGuid.includes(";+;"))
+				await conversation.commit((tx) => cancelDrafts(tx, conversation.id), BACKGROUND_CONTEXT);
 			await options.closeBrowsers?.(conversation.id);
 			await conversation.configure({ modelTools: null }, BACKGROUND_CONTEXT);
 			await conversation.reset(undefined, BACKGROUND_CONTEXT);

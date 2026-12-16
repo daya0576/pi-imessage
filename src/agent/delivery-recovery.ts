@@ -18,7 +18,7 @@ import { RUN_RECORD, runRecord } from "./run.ts";
 
 export const DELIVERY_KIND = "imessage.delivery";
 type Destination = { chatGuid: string; chat?: ConversationId; conversationId: ConversationId } & (
-	| { kind: "reply"; answerId: EntryId }
+	| { kind: "reply"; answerId: EntryId; reconciledText?: string }
 	| { kind: "direct"; requestId: string; respectAllowlist: boolean }
 );
 type Input = Destination & { previous?: TaskId; createdAt: number; file: boolean };
@@ -34,7 +34,7 @@ async function part(tx: Tx, input: Destination, file: boolean) {
 		const entry = await tx.entry(AssistantEntry, input.answerId);
 		return {
 			status: answers[key],
-			value: finalReplyText(entry?.model?.[0]),
+			value: input.reconciledText ?? finalReplyText(entry?.model?.[0]),
 			set: (status: DeliveryStatus) => {
 				answers[key] = status;
 			},
