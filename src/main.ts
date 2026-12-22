@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
-import { type Cursor, createRegistry, type Extension } from "@earendil-works/pi-durable";
+import { type Cursor, createRegistry, type Extension, ResetEntry } from "@earendil-works/pi-durable";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import {
@@ -223,6 +223,19 @@ export async function startService(
 			)
 				throw new Error(`Missing extension for unfinished schedule: ${saved.id}`);
 		}
+		// Tasks can commit an empty reset directly. Commands close browsers before resetting,
+		// and a model handoff (reset with text) keeps its session.
+		harness.observeCommits({
+			advance({ changes }) {
+				for (const change of changes) {
+					if (change.type !== "entry") continue;
+					const entry = change.value;
+					if (ResetEntry.is(entry) && entry.byTaskId !== undefined && !entry.model)
+						browser.reset(entry.conversationId);
+				}
+			},
+			end() {},
+		});
 		await scheduling.initialize(activeExtensions);
 		await recoverSending(harness);
 		progress = await startProgress(harness, options.workingDir, sender);
@@ -370,7 +383,7 @@ export async function startService(
 					{
 						type: "write",
 						requestId: snapshot.guid,
-						entry: { kind: "imessage.command", data: { text: snapshot.text } },
+						entry: { kind: "imessage.command", data: { text: snapshot.text, timestamp: Date.now() } },
 					},
 					BACKGROUND_CONTEXT,
 				);

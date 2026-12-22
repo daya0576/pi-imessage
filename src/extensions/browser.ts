@@ -96,6 +96,9 @@ export async function createBrowser(workingDir: string, agentDir: string) {
 	);
 	const cli = join(agentDir, "bin", "pi-browser");
 	const queues = new Map<number, Promise<unknown>>();
+	// Startup closes all old sessions. Remember the immutable owner chain of each new open so
+	// a committed reset can queue scoped closes synchronously, ahead of the next turn's tools.
+	const scopes = new Map<number, Set<ConversationId>>();
 
 	async function ownedScope(id: number) {
 		if (!Number.isSafeInteger(id) || id < 1) throw new Error("Invalid browser conversation");
@@ -272,6 +275,7 @@ export async function createBrowser(workingDir: string, agentDir: string) {
 	}
 
 	function run(id: number, args: BrowserArguments, signal?: AbortSignal) {
+		if (args.action === "close") scopes.delete(id);
 		const operation = (queues.get(id) ?? Promise.resolve())
 			.catch(() => {})
 			.then(() => command(id, args, signal));
@@ -331,6 +335,17 @@ export async function createBrowser(workingDir: string, agentDir: string) {
 				replay: "unsafe",
 				executionMode: "sequential",
 				async execute(args, api, context) {
+					if (args.action === "open" && !scopes.has(api.conversationId)) {
+						const owners = await api.commit(async (tx) => {
+							const ids = new Set([api.conversationId]);
+							for (const id of ids) {
+								const owner = (await tx.conversation(id))?.owner;
+								if (owner) ids.add(owner.conversationId);
+							}
+							return ids;
+						}, context);
+						scopes.set(api.conversationId, owners);
+					}
 					return {
 						output: [{ type: "text", text: await run(api.conversationId, args, context.abortSignal) }],
 					};
@@ -341,6 +356,14 @@ export async function createBrowser(workingDir: string, agentDir: string) {
 	return {
 		extension,
 		close,
+		reset(owner: ConversationId) {
+			for (const [id, owners] of scopes) {
+				if (!owners.has(owner)) continue;
+				void run(id, { action: "close" }).catch((error: unknown) => {
+					console.warn("Browser reset failed", id, error);
+				});
+			}
+		},
 		run: (id: ConversationId, args: BrowserArguments, signal?: AbortSignal) => run(id, args, signal),
 	};
 }
