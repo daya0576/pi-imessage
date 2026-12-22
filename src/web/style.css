@@ -54,16 +54,6 @@ a {
 	border-radius: 4px;
 }
 
-.app-nav a:hover {
-	color: #eee;
-	background: #191919;
-}
-
-.app-nav a.active {
-	color: #eee;
-	background: #222;
-}
-
 :focus-visible {
 	outline: 2px solid #aaa;
 	outline-offset: 2px;
@@ -94,6 +84,20 @@ a {
 	text-overflow: ellipsis;
 	white-space: nowrap;
 	opacity: 0.55;
+}
+
+.card-header a {
+	text-decoration: none;
+}
+
+.app-nav a:hover {
+	color: #eee;
+	background: #191919;
+}
+
+.app-nav a.active {
+	color: #eee;
+	background: #222;
 }
 
 .chat-list a:hover,
@@ -194,10 +198,6 @@ button:hover {
 	align-items: center;
 	justify-content: space-between;
 	gap: 12px;
-}
-
-.card-header a {
-	text-decoration: none;
 }
 
 .meta {
