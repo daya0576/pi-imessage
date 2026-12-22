@@ -68,6 +68,23 @@ until the deadline, and `end_run` ends it early only when blocked, when the
 user is needed or when nothing in scope remains.
 
 
+### Interrupted chat replies
+
+Ordinary input admission arms one conversation-owned `imessage.model-retry`
+background task in the same commit. Only a matching transient assistant failure
+after native retries qualifies. A sleeping checkpoint wakes five minutes after
+failure, bounded by 24 hours from the oldest unresolved input. A wake checks
+ownership, the latest submission, the failure and chat availability before
+admitting a native `continue` together with its checkpoint. New messages keep
+native steer and draft reconciliation. A later answer, `/stop` or `/new`
+withdraws the continuation. No historical submission starts a task.
+
+The continuation uses the original transcript and tool results. A tool hook
+blocks identical calls from the interrupted work. The first failed long retry
+can send a one-shot delay notice. Expiry uses a single delivery receipt.
+These deadlines govern admission, so an in-flight generation can finish.
+Schedules, forks, passive writes and background conversations never arm it.
+
 ### Native schedules
 
 `agent/scheduling.ts` registers an extension with native task definitions. A

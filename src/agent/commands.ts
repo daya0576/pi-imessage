@@ -22,6 +22,7 @@ import {
 	progressEnabled,
 	setChatSwitch,
 } from "./chats.ts";
+import { ModelRetry, outstanding } from "./model-retry.ts";
 import { cancelDrafts } from "./replies.ts";
 import { activeRun, Runs, startRun } from "./run.ts";
 
@@ -142,6 +143,9 @@ export async function runCommand(options: {
 			return { reply: help };
 		case "/stop": {
 			if (run) {
+				const retry = (await harness.snapshot(ModelRetry, conversation.id, BACKGROUND_CONTEXT))?.pending
+					?.task;
+				if (retry) await harness.abortTask(retry, BACKGROUND_CONTEXT);
 				await harness.abortTask(run.taskId, BACKGROUND_CONTEXT);
 				await harness.waitForTask(run.taskId, BACKGROUND_CONTEXT);
 				await options.closeBrowsers?.(conversation.id);
@@ -150,21 +154,36 @@ export async function runCommand(options: {
 			// Abort the generation that owns the current inputs, not the conversation, so later queued
 			// Messages stay in the inbox. Retry while generation hands the same inputs over.
 			const live = async () => (await harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT))?.run;
-			const stopping = await live();
-			if (!stopping) {
+			const { stopping, cancelled } = await conversation.commit(async (tx) => {
+				const run = (await tx.doc(LiveDoc, conversation.id)).run;
+				const stopping = run && { ...run, inputs: [...run.inputs] };
+				const pending = await outstanding(tx, conversation.id);
+				if (!pending) return { stopping };
+				const queued = [];
+				for (const input of pending.inputs)
+					if ((await tx.submission(input.id))?.status === "queued") queued.push(input);
+				const doc = await tx.doc(ModelRetry, conversation.id);
+				const task = pending.task;
+				if (queued.length) doc.pending = { task, inputs: queued };
+				else delete doc.pending;
+				if (!stopping) await cancelDrafts(tx, conversation.id);
+				return { stopping, cancelled: queued.length ? undefined : task };
+			}, BACKGROUND_CONTEXT);
+			if (cancelled) await harness.abortTask(cancelled, BACKGROUND_CONTEXT);
+			if (!stopping && !cancelled) {
 				await options.closeBrowsers?.(conversation.id);
 				return { reply: "Nothing is running." };
 			}
 			for (
 				let current: typeof stopping | undefined = stopping;
-				current?.inputs[0] === stopping.inputs[0];
+				stopping && current && current.inputs[0] === stopping.inputs[0];
 				current = await live()
 			) {
 				await harness.abortTask(current.taskId, BACKGROUND_CONTEXT);
 				await harness.waitForTask(current.taskId, BACKGROUND_CONTEXT);
 			}
 			await options.closeBrowsers?.(conversation.id);
-			if (chatGuid.includes(";+;")) {
+			if (stopping && chatGuid.includes(";+;")) {
 				await conversation.commit(async (tx) => {
 					const failure = (await tx.doc(LiveDoc, conversation.id)).runFailure;
 					if (failure?.reason === "aborted" && failure.inputs[0] === stopping.inputs[0])
@@ -184,7 +203,14 @@ export async function runCommand(options: {
 			);
 			return { reply: "Stopped." };
 		}
-		case "/new":
+		case "/new": {
+			const retry = await conversation.commit(async (tx) => {
+				const doc = await tx.doc(ModelRetry, conversation.id);
+				const task = doc.pending?.task;
+				delete doc.pending;
+				return task;
+			}, BACKGROUND_CONTEXT);
+			if (retry) await harness.abortTask(retry, BACKGROUND_CONTEXT);
 			// The run task belongs to the chat conversation, so this abort stops it too.
 			await conversation.abort(BACKGROUND_CONTEXT);
 			if (chatGuid.includes(";+;"))
@@ -193,6 +219,7 @@ export async function runCommand(options: {
 			await conversation.configure({ modelTools: null }, BACKGROUND_CONTEXT);
 			await conversation.reset(undefined, BACKGROUND_CONTEXT);
 			return { reply: await status(false) };
+		}
 		case "/status":
 			return { reply: await status(true) };
 		case "/compact":

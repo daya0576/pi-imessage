@@ -5,6 +5,7 @@ import Database from "better-sqlite3";
 
 export type IncomingMessage = {
 	rowid: number;
+	receivedAt?: number;
 	guid: string;
 	chatGuid: string;
 	text: string;
@@ -194,6 +195,7 @@ export function createWatcher(options: {
 						});
 					try {
 						await options.accept({
+							...(details.ageMs === null ? {} : { receivedAt: Math.floor(now - details.ageMs) }),
 							rowid: row.rowid,
 							guid: row.guid,
 							chatGuid: row.chatGuid,

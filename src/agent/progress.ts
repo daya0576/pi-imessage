@@ -18,6 +18,7 @@ import type { MessageSender } from "../transport/send.ts";
 import { Chats, interimEnabled, progressEnabled } from "./chats.ts";
 import { DELIVERY_KIND } from "./delivery-recovery.ts";
 import { sendNotice } from "./direct-send.ts";
+import { MODEL_RETRY_KIND } from "./model-retry.ts";
 import { argumentSummary, commandPreview, formatProgress, type ProgressEvent } from "./progress-format.ts";
 import { Runs } from "./run.ts";
 
@@ -176,6 +177,7 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 				if (
 					change.type !== "task" ||
 					change.value.kind === "pi.generation" ||
+					change.value.kind === MODEL_RETRY_KIND ||
 					change.value.kind === DELIVERY_KIND
 				)
 					continue;
