@@ -2,7 +2,7 @@ import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { TranscriptContext } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
 	type FauxProviderHandle,
@@ -614,6 +614,8 @@ it("continues failed chats across restart without replaying tools, input or a sa
 	expect(faux.state.callCount).toBe(afterCorrection);
 	// A new foreground request still owns a busy chat when the old timer wakes.
 	await fail("busy");
+	// Keep this request alive across the earlier retry deadline.
+	vi.spyOn(SettingsManager.prototype, "getHttpIdleTimeoutMs").mockReturnValue(interval * 2);
 	const release = Promise.withResolvers<void>();
 	const started = Promise.withResolvers<void>();
 	faux.setResponses([
@@ -652,6 +654,56 @@ it("continues failed chats across restart without replaying tools, input or a sa
 	await vi.advanceTimersByTimeAsync(interval * 2);
 	expect(send.mock.calls.length).toBe(count + 1);
 	await vi.waitFor(async () => expect(await retries()).toEqual([]));
+
+	// Bytes still arrive after the parsed arguments stop advancing. Even an uncooperative
+	// provider must release the run for native retry without executing the unfinished call.
+	const source = createAssistantMessageEventStream();
+	const startedStream = Promise.withResolvers<AbortSignal>();
+	const requestsSpy = vi
+		.spyOn(options.runtime.models, "streamSimple")
+		.mockImplementationOnce((_model, _context, request) => {
+			if (!request?.signal) throw new Error("Missing cancellation signal");
+			startedStream.resolve(request.signal);
+			return source;
+		});
+	const idle = 1000;
+	vi.spyOn(SettingsManager.prototype, "getHttpIdleTimeoutMs").mockReturnValue(idle);
+	faux.setResponses([fauxAssistantMessage("recovered")]);
+	const stuck = await agent.submit({ ...input, guid: "stuck" });
+	const signal = await startedStream.promise;
+	const partial = call();
+	const tool = partial.content[0];
+	if (tool.type !== "toolCall") throw new Error("Missing fixture call");
+	source.push({ type: "toolcall_start", contentIndex: 0, partial });
+	for (const delta of ["a", "b", "c"]) {
+		await vi.advanceTimersByTimeAsync(700);
+		tool.arguments = { input: delta };
+		source.push({ type: "toolcall_delta", contentIndex: 0, delta, partial });
+	}
+	await vi.advanceTimersByTimeAsync(idle - 1);
+	expect(signal.aborted).toBe(false);
+	for (const delta of ["  ", "junk"])
+		source.push({ type: "toolcall_delta", contentIndex: 0, delta, partial });
+	await vi.advanceTimersByTimeAsync(1);
+	expect(signal.aborted).toBe(true);
+	source.push({ type: "done", reason: "toolUse", message: partial });
+	await answered(stuck);
+	expect(requestsSpy).toHaveBeenCalledTimes(2);
+	expect(effect).toHaveBeenCalledTimes(1);
+	await agent.deliver();
+	expect(textCalls().at(-1)).toEqual(["chat", "recovered"]);
+
+	const parent = new AbortController();
+	requestsSpy.mockReturnValueOnce(createAssistantMessageEventStream());
+	const wrapped = modelConfig.withModelPolicy(options.runtime.models, () => ({}));
+	const cancelled = wrapped.completeSimple(
+		faux.getModel(),
+		{ messages: [] },
+		{ timeoutMs: idle, signal: parent.signal },
+	);
+	parent.abort();
+	expect((await cancelled).stopReason).toBe("aborted");
+	expect(requestsSpy.mock.calls.at(-1)?.[2]?.signal?.aborted).toBe(true);
 });
 
 // #33 Phase 2: reread delivery settings without retrying a possibly completed rich send.

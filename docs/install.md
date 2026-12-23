@@ -68,10 +68,14 @@ provider request timeout, otherwise `httpIdleTimeoutMs` supplies that default
 option to supporting providers. Separately, application HTTP transport uses
 `httpIdleTimeoutMs` for native header/body inactivity timers; 0 disables those
 timers. An explicit provider request timeout can still limit a request when
-socket-idle timers are disabled. Provider retry limits/delay caps and `retry`
-generation policy are executed by Pi/Durable; transport remains SSE. These do
-not replace the old host activity timer, prompt maximum-duration or
-compaction-deadline behavior.
+socket-idle timers are disabled.
+
+For each generation or compaction, the effective request timeout also bounds
+the wait for model progress, starting with the request. New content renews
+the timer. SSE keepalives, whitespace and repeated unchanged tool argument
+snapshots do not. Expiry cancels just that provider request and returns a
+retryable error without partial tool calls. User cancellation stays an abort.
+Pi/Durable owns retry policy and backoff. There is no total turn deadline.
 
 Web defaults to localhost:7750 and has no authentication. Never expose it to
 untrusted networks.
