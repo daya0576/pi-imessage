@@ -11,7 +11,14 @@ import {
 	fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
 import { ModelRuntime, SettingsManager } from "@earendil-works/pi-coding-agent";
-import { defineExtension, defineTool, Harness, type Submission, UserEntry } from "@earendil-works/pi-durable";
+import {
+	defineExtension,
+	defineTask,
+	defineTool,
+	Harness,
+	type Submission,
+	UserEntry,
+} from "@earendil-works/pi-durable";
 import { Type } from "typebox";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Chats } from "../src/agent/chats.ts";
@@ -19,6 +26,7 @@ import type { SendText } from "../src/agent/deliver.ts";
 import { DirectSends } from "../src/agent/direct-send.ts";
 import * as modelConfig from "../src/agent/models.ts";
 import { Deliveries } from "../src/agent/replies.ts";
+import { Schedules } from "../src/agent/scheduling.ts";
 import { startService } from "../src/main.ts";
 import type { MessageSender } from "../src/transport/send.ts";
 
@@ -734,6 +742,239 @@ it("uses supplied agent configuration and releases ownership after startup failu
 		);
 	}
 	expect(faux.state.callCount).toBe(0);
+	// #33: verify Pi 1.9.0 google-ai-ultra/gemini-4-neon high offline catalog, fallback without auth, and inheritance.
+	await agent.close();
+	vi.restoreAllMocks();
+	vi.stubEnv("PI_OFFLINE", "1");
+	const ultraDir = await mkdtemp(join(tmpdir(), "imessage-ultra-"));
+	const ultraWork = join(ultraDir, "workspace");
+	const ultraAgentDir = join(ultraDir, "agent");
+	let ultraService: Awaited<ReturnType<typeof startService>> | undefined;
+	let scheduleService: Awaited<ReturnType<typeof startService>> | undefined;
+	try {
+		await mkdir(join(ultraWork, ".pi"), { recursive: true });
+		await mkdir(ultraAgentDir, { recursive: true });
+		await writeFile(
+			join(ultraWork, "settings.json"),
+			JSON.stringify({
+				chatAllowlist: { whitelist: ["*"], blacklist: [] },
+				modelPolicy: { fallback: { provider: "faux-fallback", modelId: "faux-1" } },
+			}),
+		);
+		await writeFile(
+			join(ultraAgentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"faux-fallback": {
+						baseUrl: "http://127.0.0.1:1",
+						api: "openai-completions",
+						apiKey: "synthetic-key",
+						models: [
+							{
+								id: "faux-1",
+								name: "Faux Fallback",
+								reasoning: true,
+								input: ["text"],
+								contextWindow: 128000,
+								maxTokens: 4096,
+							},
+						],
+					},
+				},
+			}),
+		);
+		await writeFile(join(ultraAgentDir, "auth.json"), "{}");
+		const ultraRuntime = await modelConfig.openModels(ultraAgentDir);
+		const neon = ultraRuntime.getModel("google-ai-ultra", "gemini-4-neon");
+		expect(neon).toMatchObject({
+			provider: "google-ai-ultra",
+			id: "gemini-4-neon",
+			api: "google-interactions",
+			contextWindow: 1_048_576,
+			reasoning: true,
+		});
+		expect(neon?.thinkingLevelMap?.high).toBe("high");
+		expect(ultraRuntime.hasConfiguredAuth("google-ai-ultra")).toBe(false);
+		await writeFile(
+			join(ultraWork, ".pi", "settings.json"),
+			JSON.stringify({
+				defaultProvider: "google-ai-ultra",
+				defaultModel: "gemini-4-neon",
+				defaultThinkingLevel: "high",
+			}),
+		);
+		expect(
+			await modelConfig.readDefaults(ultraRuntime, ultraWork, ultraAgentDir, {
+				fallback: { provider: "faux-fallback", modelId: "faux-1" },
+			}),
+		).toEqual({
+			model: { provider: "faux-fallback", modelId: "faux-1" },
+			thinkingLevel: "high",
+		});
+		await writeFile(
+			join(ultraWork, ".pi", "settings.json"),
+			JSON.stringify({
+				defaultProvider: "faux-fallback",
+				defaultModel: "faux-1",
+				defaultThinkingLevel: "medium",
+			}),
+		);
+		expect(await modelConfig.readDefaults(ultraRuntime, ultraWork, ultraAgentDir)).toEqual({
+			model: { provider: "faux-fallback", modelId: "faux-1" },
+			thinkingLevel: "medium",
+		});
+		await writeFile(
+			join(ultraAgentDir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: "synthetic-access",
+					refresh: "synthetic-refresh",
+					expires: Date.now() + 3_600_000,
+				},
+			}),
+		);
+		await writeFile(
+			join(ultraWork, ".pi", "settings.json"),
+			JSON.stringify({
+				defaultProvider: "google-ai-ultra",
+				defaultModel: "gemini-4-neon",
+				defaultThinkingLevel: "high",
+			}),
+		);
+		expect(await modelConfig.readDefaults(ultraRuntime, ultraWork, ultraAgentDir)).toEqual({
+			model: { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+			thinkingLevel: "high",
+		});
+		vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation(() => {
+			throw new Error("Unexpected model request");
+		});
+		await writeFile(
+			join(ultraWork, ".pi", "settings.json"),
+			JSON.stringify({
+				defaultProvider: "faux-fallback",
+				defaultModel: "faux-1",
+				defaultThinkingLevel: "medium",
+			}),
+		);
+		ultraService = await startService({
+			workingDir: ultraWork,
+			agentDir: ultraAgentDir,
+			extensions: () => [],
+			send,
+			sendAttachment,
+		});
+		await ultraService.command({ chatGuid: "existing-chat", guid: "ultra-init", text: "/thinking low" });
+		await writeFile(
+			join(ultraWork, ".pi", "settings.json"),
+			JSON.stringify({
+				defaultProvider: "google-ai-ultra",
+				defaultModel: "gemini-4-neon",
+				defaultThinkingLevel: "high",
+			}),
+		);
+		await ultraService.command({ chatGuid: "existing-chat", guid: "ultra-reload", text: "/reload" });
+		const ultraChats = (await ultraService.harness.snapshot(Chats, BACKGROUND_CONTEXT))?.items ?? [];
+		const existingChat = ultraChats.find((item) => item.chatGuid === "existing-chat");
+		if (!existingChat) throw new Error("Missing existing chat");
+		expect(
+			await (await ultraService.harness.conversation(existingChat.conversationId, BACKGROUND_CONTEXT))?.agent(
+				BACKGROUND_CONTEXT,
+			),
+		).toMatchObject({
+			model: { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+			thinkingLevel: "low",
+		});
+		await ultraService.command({ chatGuid: "existing-chat", guid: "ultra-high", text: "/thinking high" });
+		expect(
+			await (await ultraService.harness.conversation(existingChat.conversationId, BACKGROUND_CONTEXT))?.agent(
+				BACKGROUND_CONTEXT,
+			),
+		).toMatchObject({
+			model: { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+			thinkingLevel: "high",
+		});
+		await ultraService.command({ chatGuid: "fresh-chat", guid: "ultra-fresh", text: "/status" });
+		const freshChat = (await ultraService.harness.snapshot(Chats, BACKGROUND_CONTEXT))?.items.find(
+			(item) => item.chatGuid === "fresh-chat",
+		);
+		if (!freshChat) throw new Error("Missing fresh chat");
+		expect(
+			await (await ultraService.harness.conversation(freshChat.conversationId, BACKGROUND_CONTEXT))?.agent(
+				BACKGROUND_CONTEXT,
+			),
+		).toMatchObject({
+			model: { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+			thinkingLevel: "high",
+		});
+		await ultraService.close();
+		ultraService = undefined;
+		const scheduledWork = join(ultraDir, "scheduled-workspace");
+		await mkdir(join(scheduledWork, ".pi"), { recursive: true });
+		await writeFile(
+			join(scheduledWork, "settings.json"),
+			JSON.stringify({ chatAllowlist: { whitelist: ["*"], blacklist: [] } }),
+		);
+		await writeFile(
+			join(scheduledWork, ".pi", "settings.json"),
+			JSON.stringify({
+				defaultProvider: "google-ai-ultra",
+				defaultModel: "gemini-4-neon",
+				defaultThinkingLevel: "high",
+			}),
+		);
+		const scheduleTask = defineTask({
+			name: "ultra.noop",
+			version: 1,
+			initial: () => ({ phase: "done" as const }),
+			phases: {
+				async done(_task, runtime, context) {
+					await runtime.commit(
+						() => ({ status: "terminal", outcome: { status: "completed", result: { ok: true } } }),
+						context,
+					);
+				},
+			},
+			async abort(_task, runtime, context) {
+				await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context);
+			},
+		});
+		scheduleService = await startService({
+			workingDir: scheduledWork,
+			agentDir: ultraAgentDir,
+			extensions: () => [
+				{
+					...defineExtension({ name: "ultra-schedule", tasks: [scheduleTask] }),
+					schedules: [
+						{
+							id: "ultra-daily",
+							name: "Ultra daily",
+							kind: "task",
+							time: "09:00",
+							task: scheduleTask.definition.name,
+						},
+					],
+				},
+			],
+			send,
+			sendAttachment,
+		});
+		const scheduled = (await scheduleService.harness.snapshot(Schedules, BACKGROUND_CONTEXT))?.items[0];
+		if (!scheduled) throw new Error("Missing scheduled job");
+		expect(
+			await (await scheduleService.harness.conversation(scheduled.conversationId, BACKGROUND_CONTEXT))?.agent(
+				BACKGROUND_CONTEXT,
+			),
+		).toMatchObject({
+			model: { provider: "google-ai-ultra", modelId: "gemini-4-neon" },
+			thinkingLevel: "high",
+		});
+	} finally {
+		await ultraService?.close();
+		await scheduleService?.close();
+		vi.unstubAllEnvs();
+		await rm(ultraDir, { recursive: true, force: true });
+	}
 });
 
 // #33 Phase 1: shutting down must cancel active model work before releasing ownership.

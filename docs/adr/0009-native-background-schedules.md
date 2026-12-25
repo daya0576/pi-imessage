@@ -1,6 +1,6 @@
 # 0009. Native background schedules and read-only execution history
 
-Status: proposed (owner requested native scheduling, compact migration and Web history)
+Status: accepted (2026-12-13)
 
 **Problem.** The retired scheduler called HTTP `/prompt`, which no longer exists.
 The six-hour maintenance `setInterval` also loses its next deadline on restart.

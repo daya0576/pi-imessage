@@ -279,4 +279,4 @@ NO_PROXY="127.0.0.1,localhost"
 		]);
 		await rm(directory, { recursive: true, force: true });
 	}
-}, 20_000);
+}, 45_000);

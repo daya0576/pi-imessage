@@ -1,7 +1,7 @@
 import { extname } from "node:path";
 import { defineExtension, defineTool, GenerationTask, hook } from "@earendil-works/pi-durable";
 import { getOrThrow } from "@earendil-works/pi-durable/env";
-import { createReadTool } from "@earendil-works/pi-durable/tools";
+import { createReadTool, type ReadToolDetails } from "@earendil-works/pi-durable/tools";
 import sharp from "sharp";
 
 const imagePrefix = "Image file (read at request time): ";
@@ -9,7 +9,7 @@ const read = createReadTool();
 export const ImageRead = defineExtension({
 	name: "image-read",
 	tools: [
-		defineTool({
+		defineTool<typeof read.parameters, ReadToolDetails | { imagePath: string }>({
 			...read,
 			description: `${read.description} Images are kept as file references and resized at request time.`,
 			async execute(args, api, context) {
