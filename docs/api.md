@@ -72,12 +72,14 @@ reminders and PT Automation routes remain removed and return 404.
 
 `GET /scheduled` and `GET /scheduled/data` expose configured native background
 jobs, not the retained legacy cron files. The JSON view contains `jobs`
-with cadence, enabled state, native scheduler task/conversation IDs, phase and
-`nextAt`, and each job's latest ten execution tasks. `recent` contains the latest
-ten executions across all jobs. Results separate native task outcome from the
-message transport receipt (`sent` is not recipient confirmation). These views
-never resume the Harness or invoke a model. POST/DELETE return 404; there are no
-run, pause or resend buttons. Scheduling configuration takes effect at startup.
+with cadence, kind, optional `group` and `description`, token usage (`tokens`),
+native scheduler task/conversation IDs, phase and `nextAt`, and each job's latest
+ten execution tasks. `recent` contains the latest ten executions across all jobs.
+Results separate native task outcome from the message transport receipt (`sent`
+is not recipient confirmation). These views never resume the Harness or invoke a
+model. POST/DELETE return 404; there are no run, pause or resend buttons.
+Scheduling configuration takes effect at startup and on `/reload` or
+`reload_extensions` (undeclared schedules are deleted permanently).
 Daily slots and learning dates use the service machine's local timezone (or an
 explicit process `TZ`). Each job includes `timezone`; Web deadlines and history
 use it even when the browser is in another timezone. Saved absolute deadlines

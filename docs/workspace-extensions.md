@@ -133,7 +133,7 @@ Conflicting reuse fails rather than changing an existing request.
 
 Removing a request prevents future admission, not an already admitted business
 task. Re-adding a consumed ID never runs it again. Business per-date dedupe and
-delivery receipts still apply; a trial does not force another English card.
+delivery receipts still apply; a trial does not force a duplicate daily delivery.
 Regular task IDs and deadlines do not move. Historical operator runs remain
 stored, but startup `--run-scheduled` flags are no longer accepted.
 
