@@ -33,10 +33,12 @@ import type { SendText } from "../src/agent/deliver.ts";
 import { DirectSends } from "../src/agent/direct-send.ts";
 import * as modelConfig from "../src/agent/models.ts";
 import { argumentSummary, commandPreview, formatProgress } from "../src/agent/progress-format.ts";
-import { Deliveries } from "../src/agent/replies.ts";
+import { Deliveries, RETRY_BACKOFF_MS, RETRY_PACE_MS } from "../src/agent/replies.ts";
 import { Schedules } from "../src/agent/scheduling.ts";
+import { ScheduledOutbox } from "../src/extensions/schedules.ts";
 import { startApplication, startMessaging, startService } from "../src/main.ts";
 import * as httpTransport from "../src/transport/http.ts";
+import { tagDeliveryError } from "../src/transport/rich-text.ts";
 import { createWatcher } from "../src/transport/watch.ts";
 
 let directory: string;
@@ -93,6 +95,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.useRealTimers();
 	await service?.close();
 	service = undefined;
 	database.close();
@@ -645,6 +648,49 @@ it("holds a failed attachment row, delivers saved work and retries admission aft
 		["iMessage;-;dm", "saved while blocked"],
 		["iMessage;-;dm", "image received"],
 	]);
+
+	// A permanently untransferred imagent TemporaryItems attachment with U+FFFC placeholder skips after the grace window.
+	let now = 1_700_000_000_000;
+	vi.spyOn(Date, "now").mockImplementation(() => now);
+	const untransferredRowid = insert("untransferred", "\uFFFC");
+	database.prepare("UPDATE message SET cache_has_attachments=1 WHERE ROWID=?").run(untransferredRowid);
+	const missingAttachmentId = Number(
+		database
+			.prepare("INSERT INTO attachment VALUES (?)")
+			.run(join(directory, "imagent-temporary-missing.png")).lastInsertRowid,
+	);
+	database
+		.prepare("INSERT INTO message_attachment_join VALUES (?,?)")
+		.run(untransferredRowid, missingAttachmentId);
+	const afterRowid = insert("after-untransferred", "next message");
+	await expect(service.poll()).rejects.toMatchObject({ code: "ENOENT" });
+	expect((await service.harness.snapshot(WatchCursor, BACKGROUND_CONTEXT))?.rowid).toBe(rowid);
+	faux.setResponses([fauxAssistantMessage("recovered after skip")]);
+	now += 20_000;
+	await service.poll();
+	expect(console.warn).toHaveBeenCalledWith(
+		expect.any(String),
+		"Messages row skipped",
+		expect.objectContaining({
+			reason: "unreadable-attachments",
+			guid: "untransferred",
+			textChars: 0,
+			attachmentRows: 1,
+			attachments: 0,
+			waitedMs: 20_000,
+		}),
+	);
+	await vi.waitFor(() => expect(faux.state.callCount).toBe(3));
+	await vi.waitFor(async () => {
+		await service?.poll();
+		expect(send).toHaveBeenCalledTimes(3);
+	});
+	expect((await service.harness.snapshot(WatchCursor, BACKGROUND_CONTEXT))?.rowid).toBe(afterRowid);
+	expect(textCalls()).toEqual([
+		["iMessage;-;dm", "saved while blocked"],
+		["iMessage;-;dm", "image received"],
+		["iMessage;-;dm", "recovered after skip"],
+	]);
 });
 
 // #33 Phase 2: the automatic host must use saved reply receipts, not regenerate the answer.
@@ -955,7 +1001,7 @@ it("does not advance its local cursor when admission or cursor persistence fails
 		const lateAttachmentRowid = Number(
 			database
 				.prepare("INSERT INTO message(guid,text,cache_has_attachments) VALUES (?,?,1)")
-				.run("late-att-guid", "with photo").lastInsertRowid,
+				.run("late-att-guid", "\uFFFCwith photo").lastInsertRowid,
 		);
 		database.prepare("INSERT INTO chat_message_join VALUES (?,?)").run(lateAttachmentRowid, 1);
 		await watcher.poll();
@@ -970,7 +1016,11 @@ it("does not advance its local cursor when admission or cursor persistence fails
 		await watcher.poll();
 		expect(watcher.cursor).toBe(lateAttachmentRowid);
 		expect(accept).toHaveBeenLastCalledWith(
-			expect.objectContaining({ guid: "late-att-guid", attachments: ["/tmp/late.jpg"] }),
+			expect.objectContaining({
+				guid: "late-att-guid",
+				text: "with photo",
+				attachments: ["/tmp/late.jpg"],
+			}),
 		);
 
 		// Permanently unlinked or empty rows time out and skip so later messages are never stranded.
@@ -1016,4 +1066,206 @@ it("does not advance its local cursor when admission or cursor persistence fails
 	).toThrow("reconcile");
 	// The fixture remains readable; all failed-open SQLite handles have been closed.
 	expect((await readFile(options.dbPath)).length).toBeGreaterThan(0);
+});
+
+it("recovers confirmed-unsent replies, scheduled pushes and attachments in chat order without replaying legacy unknown, progress or superseded drafts", async () => {
+	options.intervalMs = 60_000;
+	vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+	const advance = async (ms: number) => {
+		await vi.advanceTimersByTimeAsync(ms);
+	};
+	const sendAttachment = vi.mocked(options.sendAttachment);
+	sendAttachment.mockReset().mockResolvedValue(undefined);
+	const sentAttachmentCalls = () =>
+		sendAttachment.mock.calls.map(([chatGuid, filePath]) => [chatGuid, filePath]);
+
+	// Pre-seed legacy unknown reply and direct send (without retry metadata), plus a superseded draft.
+	const manual = await startService(options);
+	let legacyReplyId = 0;
+	let supersededDraftId = 0;
+	let replacementAnswerId = 0;
+	const error10827 = tagDeliveryError(
+		new Error("execution error: An error of type -10827 has occurred. (-10827)"),
+		{ kind: "pre_send" },
+	);
+	try {
+		faux.setResponses([fauxAssistantMessage("legacy reply"), fauxAssistantMessage("obsolete held draft")]);
+		const legacy = await (
+			await manual.submit({ chatGuid: "iMessage;-;dm", guid: "legacy-in", text: "legacy" })
+		).wait(BACKGROUND_CONTEXT);
+		if (legacy.status !== "done" || legacy.type !== "input") throw new Error("Expected legacy answer");
+		legacyReplyId = legacy.answer;
+		await manual.harness.commit(async (tx) => {
+			(await tx.doc(Deliveries, legacy.conversationId)).answers[String(legacyReplyId)] = "unknown";
+			(await tx.doc(DirectSends)).requests.push({
+				chatGuid: "iMessage;-;dm",
+				requestId: "legacy-direct",
+				text: "legacy direct",
+				filePath: "/fake/legacy.png",
+				textStatus: "unknown",
+				fileStatus: "not_attempted",
+			});
+		}, BACKGROUND_CONTEXT);
+
+		const held = await (
+			await manual.submit({ chatGuid: "iMessage;-;dm", guid: "held-in", text: "old draft" })
+		).wait(BACKGROUND_CONTEXT);
+		if (held.status !== "done" || held.type !== "input") throw new Error("Expected held draft");
+		supersededDraftId = held.answer;
+		await manual.harness.commit(async (tx) => {
+			(await tx.doc(Deliveries, held.conversationId)).drafts = {
+				[String(supersededDraftId)]: { status: "held", reason: "newer_input" },
+			};
+		}, BACKGROUND_CONTEXT);
+
+		// Claim replacement answer under -10827 before submitting the next turn, so ADR 0007 does not hold it.
+		send.mockRejectedValue(error10827);
+		sendAttachment.mockRejectedValue(error10827);
+		faux.setResponses([fauxAssistantMessage("replacement answer"), fauxAssistantMessage("second reply")]);
+		const replacement = await (
+			await manual.submit({ chatGuid: "iMessage;-;dm", guid: "replace-in", text: "update" })
+		).wait(BACKGROUND_CONTEXT);
+		if (replacement.status !== "done" || replacement.type !== "input")
+			throw new Error("Expected replacement answer");
+		replacementAnswerId = replacement.answer;
+		await manual.deliver();
+		await (await manual.submit({ chatGuid: "iMessage;-;dm", guid: "second-in", text: "next" })).wait(
+			BACKGROUND_CONTEXT,
+		);
+		await manual.deliver();
+	} finally {
+		await manual.close();
+	}
+
+	// Simulate macOS AppleScript -10827 outage across scheduled outbox and ephemeral notices.
+	service = await startMessaging(options);
+	await service.harness.commit(async (tx) => {
+		(await tx.doc(ScheduledOutbox)).items.push({
+			chatGuid: "iMessage;-;dm",
+			requestId: "scheduled:daily:2026-12-15",
+			text: "scheduled push",
+			filePath: "/tmp/sched.png",
+		});
+	}, BACKGROUND_CONTEXT);
+	await service.sendDirect(
+		{ chatGuid: "iMessage;-;dm", requestId: "progress:999", text: "stale progress" },
+		{ ephemeral: true, recordInChat: false },
+	);
+	await service.poll();
+
+	// Reopen across service restart with zero new incoming rows in messages.db.
+	await service.close();
+	send.mockReset().mockResolvedValue(undefined);
+	sendAttachment.mockReset().mockResolvedValue(undefined);
+	service = await startMessaging({ ...options, autostart: false });
+	service.harness.resume();
+
+	// The native deadline survives restart. No watcher tick, poll() or new input drives recovery.
+	const deliveries = async () =>
+		(await service?.harness.inspect(BACKGROUND_CONTEXT))?.tasks.filter(
+			({ record }) => record.kind === "imessage.delivery",
+		) ?? [];
+	const pending = await deliveries();
+	expect(pending).toHaveLength(3);
+	expect(pending.every(({ record }) => record.background)).toBe(true);
+	expect(pending.find(({ record }) => record.state.status === "sleeping")?.record.state).toMatchObject({
+		status: "sleeping",
+		until: Date.now() + RETRY_BACKOFF_MS[0],
+		checkpoint: { phase: "attempt", failures: 1 },
+	});
+	await advance(RETRY_BACKOFF_MS[0] - 1);
+	expect(textCalls()).toEqual([]);
+	await advance(1);
+	await vi.waitFor(() => expect(textCalls()).toEqual([["iMessage;-;dm", "replacement answer"]]));
+	await advance(RETRY_PACE_MS);
+	await vi.waitFor(() =>
+		expect(textCalls().map((x) => x[1])).toEqual(["replacement answer", "second reply"]),
+	);
+	await advance(RETRY_PACE_MS);
+	await vi.waitFor(() =>
+		expect(textCalls().map((x) => x[1])).toEqual(["replacement answer", "second reply", "scheduled push"]),
+	);
+	await advance(RETRY_PACE_MS);
+	await vi.waitFor(async () => expect(await deliveries()).toHaveLength(0));
+	expect(sentAttachmentCalls()).toEqual([["iMessage;-;dm", "/tmp/sched.png"]]);
+	// Legacy unknown, ephemeral progress, and superseded draft were never sent.
+	const dmChat = (await service.harness.snapshot(Chats, BACKGROUND_CONTEXT))?.items.find(
+		(item) => item.chatGuid === "iMessage;-;dm",
+	);
+	if (!dmChat) throw new Error("Missing dm chat");
+	const dmDeliveries = await service.harness.snapshot(Deliveries, dmChat.conversationId, BACKGROUND_CONTEXT);
+	expect(dmDeliveries?.answers[String(legacyReplyId)]).toBe("unknown");
+	expect(dmDeliveries?.answers[String(replacementAnswerId)]).toBe("sent");
+	expect(dmDeliveries?.drafts?.[String(supersededDraftId)]).toEqual({
+		status: "superseded",
+		replacement: replacementAnswerId,
+	});
+	const directRequests = (await service.harness.snapshot(DirectSends, BACKGROUND_CONTEXT))?.requests ?? [];
+	expect(directRequests.find((item) => item.requestId === "legacy-direct")?.textStatus).toBe("unknown");
+	expect(directRequests.find((item) => item.requestId === "progress:999")?.textStatus).toBe("not_attempted");
+	expect(directRequests.find((item) => item.requestId === "scheduled:daily:2026-12-15")).toMatchObject({
+		textStatus: "sent",
+		fileStatus: "sent",
+	});
+
+	// Partial attachment failure retries only the attachment without duplicating text.
+	send.mockClear();
+	sendAttachment.mockClear();
+	sendAttachment.mockRejectedValueOnce(error10827);
+	const partial = await service.sendDirect({
+		chatGuid: "iMessage;-;dm",
+		requestId: "partial-retry",
+		text: "partial caption",
+		filePath: "/tmp/photo.png",
+	});
+	expect(partial).toMatchObject({ textStatus: "sent", fileStatus: "retrying" });
+	send.mockClear();
+	sendAttachment.mockClear();
+	await advance(RETRY_BACKOFF_MS[0]);
+	await vi.waitFor(async () => expect(await deliveries()).toHaveLength(0));
+	expect(textCalls()).toEqual([]);
+	expect(sentAttachmentCalls()).toEqual([["iMessage;-;dm", "/tmp/photo.png"]]);
+	// Independent chats sleeping through the same outage share a persisted rate limit.
+	send.mockRejectedValueOnce(error10827);
+	await service.sendDirect({ chatGuid: "iMessage;+;group", requestId: "group", text: "group" });
+	await service.sendDirect({ chatGuid: "iMessage;-;dm", requestId: "dm", text: "dm" });
+	send.mockClear();
+	const nextAllowed = Date.now() + RETRY_BACKOFF_MS[0] + RETRY_PACE_MS;
+	await advance(RETRY_BACKOFF_MS[0]);
+	await vi.waitFor(async () => {
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(
+			(await deliveries()).some(
+				({ record }) => record.state.status === "sleeping" && (record.state.until ?? 0) >= nextAllowed,
+			),
+		).toBe(true);
+	});
+	await advance(RETRY_PACE_MS);
+	await vi.waitFor(async () => expect(await deliveries()).toHaveLength(0));
+	expect(
+		textCalls()
+			.map(([, text]) => text)
+			.sort(),
+	).toEqual(["dm", "group"]);
+	send.mockClear();
+	// Timeouts can leave no row until much later. A delayed row never authorizes another send.
+	sendAttachment.mockRejectedValueOnce(new Error("transfer timed out"));
+	const upload = { chatGuid: "iMessage;-;dm", requestId: "late-upload", filePath: "/tmp/sleep.mp4" };
+	expect(await service.sendDirect(upload)).toMatchObject({ fileStatus: "unknown" });
+	send.mockRejectedValueOnce(new Error('Command failed: send "(-10827)" AppleEvent timeout (-1712)'));
+	const late = { chatGuid: "iMessage;-;dm", requestId: "late-text", text: "late body" };
+	expect(await service.sendDirect(late)).toMatchObject({ textStatus: "unknown" });
+	await advance(20_000);
+	database.exec(
+		"INSERT INTO message(guid,text,is_from_me) VALUES ('late','late body',1); INSERT INTO chat_message_join VALUES(last_insert_rowid(),1)",
+	);
+	await service.close();
+	service = await startMessaging(options);
+	await advance(30_000);
+	expect(await service.sendDirect(late)).toMatchObject({ textStatus: "unknown" });
+	expect(await service.sendDirect(upload)).toMatchObject({ fileStatus: "unknown" });
+	expect(await deliveries()).toHaveLength(0);
+	expect(send).toHaveBeenCalledTimes(1);
+	expect(sendAttachment).toHaveBeenCalledTimes(2);
+	vi.useRealTimers();
 });

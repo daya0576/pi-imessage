@@ -234,7 +234,8 @@ it("reconciles unsent answers with multiple senders and preserves the replaced d
 			expect(facts).toContain(" unattempted: ");
 			nextStarted.resolve();
 			await finishNext.promise;
-			return fauxAssistantMessage(newText);
+			const id = facts?.match(/#(\d+) unattempted/)?.[1];
+			return fauxAssistantMessage(`[[reply #${id}]]\n${newText}`);
 		},
 	]);
 	const source = {
@@ -289,6 +290,74 @@ it("reconciles unsent answers with multiple senders and preserves the replaced d
 		finishFirst.resolve();
 		finishNext.resolve();
 	}
+
+	// #33: the first follow-up lands between final and claim. Two messages from
+	// another sender steer together while the second answer is being generated.
+	const secondStarted = Promise.withResolvers<void>();
+	const finishSecond = Promise.withResolvers<void>();
+	const missed = Promise.withResolvers<void>();
+	const repair = Promise.withResolvers<void>();
+	const stock = `Stock example. ${"Details. ".repeat(50).trim()}`;
+	const index = "Index example.";
+	const other = "Afternoon break.";
+	faux.setResponses([
+		fauxAssistantMessage(stock),
+		async () => {
+			secondStarted.resolve();
+			await finishSecond.promise;
+			return fauxAssistantMessage(index);
+		},
+		(context) => {
+			const facts = replyDelivery(context);
+			expect(facts).toContain(" held: ");
+			expect(facts).toContain(" unattempted: ");
+			expect(facts).toContain("from Alex] Stock?");
+			expect(facts).toContain("from Alex] And index?");
+			return fauxAssistantMessage(other); // Omits both unsent answers.
+		},
+		async (context) => {
+			missed.resolve();
+			await repair.promise;
+			const ids = [...(replyDelivery(context) ?? "").matchAll(/^- #(\d+) (held|unattempted):/gm)];
+			expect(ids).toHaveLength(3);
+			return fauxAssistantMessage(
+				`[[keep #${ids[0][1]}]]\n[[keep #${ids[1][1]}]]\n[[reply #${ids[2][1]}]]\n${other}`,
+			);
+		},
+	]);
+	const submit = (guid: string, text: string, sender = "Alex") =>
+		agent.submit({ ...source, sender, guid, text });
+	const one = await answered(await submit("a3", "Stock?"));
+	const two = await submit("a4", "And index?");
+	try {
+		await secondStarted.promise;
+		await agent.deliver();
+		const three = await submit("b2", "Morning break.", "Blair");
+		const four = await submit("b3", "I meant afternoon.", "Blair");
+		expect((await four.status(BACKGROUND_CONTEXT)).status).toBe("queued");
+		finishSecond.resolve();
+		const second = await answered(two);
+		await missed.promise;
+		await agent.deliver();
+		expect(send).toHaveBeenCalledTimes(1);
+		repair.resolve();
+		const [third, fourth] = await Promise.all([answered(three), answered(four)]);
+		expect(fourth.answer).toBe(third.answer);
+		await agent.close();
+		agent = await startService(options);
+		await Promise.all([agent.deliver(), agent.deliver()]);
+		expect(textCalls()).toEqual([
+			[source.chatGuid, newText],
+			[source.chatGuid, [stock, index, other].join("\n\n")],
+		]);
+		const delivery = await agent.harness.snapshot(Deliveries, one.conversationId, BACKGROUND_CONTEXT);
+		for (const { answer } of [one, second])
+			expect(delivery?.drafts?.[String(answer)]).toEqual({ status: "superseded", replacement: third.answer });
+		expect(delivery?.answers[String(third.answer)]).toBe("sent");
+	} finally {
+		finishSecond.resolve();
+		repair.resolve();
+	}
 });
 
 // #33 / ADR 0007: reconciliation failure is not permission to release the obsolete draft.
@@ -327,6 +396,49 @@ it("retains a held draft after reconciliation fails and the service reopens", as
 	} finally {
 		finish.resolve();
 	}
+
+	// A second incomplete group final must neither loop nor release any draft.
+	const chatGuid = "iMessage;+;cancel";
+	const ask = (guid: string) => agent.submit({ chatGuid, guid, sender: "Alex", text: guid });
+	faux.setResponses([
+		fauxAssistantMessage("Old plan"),
+		fauxAssistantMessage("Partial"),
+		fauxAssistantMessage("Still incomplete"),
+	]);
+	const old = await answered(await ask("plan"));
+	const partial = await answered(await ask("change"));
+	await agent.deliver();
+	const drafts = async () =>
+		(await agent.harness.snapshot(Deliveries, old.conversationId, BACKGROUND_CONTEXT))?.drafts;
+	expect((await drafts())?.[String(partial.answer)]).toEqual({
+		status: "held",
+		reason: "incomplete_reconciliation",
+	});
+	expect(send).not.toHaveBeenCalled();
+	await agent.command({ chatGuid, guid: "clear", text: "/new" });
+	expect((await drafts())?.[String(old.answer)]?.status).toBe("cancelled");
+	const repairing = Promise.withResolvers<void>();
+	faux.setResponses([
+		fauxAssistantMessage("Obsolete result"),
+		fauxAssistantMessage("Another partial"),
+		async (_context, options) => {
+			repairing.resolve();
+			await new Promise((resolve) => options?.signal?.addEventListener("abort", resolve, { once: true }));
+			return fauxAssistantMessage("Cancelled");
+		},
+		fauxAssistantMessage("Fresh answer"),
+	]);
+	const beforeStop = await answered(await ask("old request"));
+	const stopping = await ask("update");
+	await repairing.promise;
+	await agent.deliver();
+	const queued = await ask("new request");
+	await agent.command({ chatGuid, guid: "stop", text: "/stop" });
+	expect(await stopping.wait(BACKGROUND_CONTEXT)).toMatchObject({ status: "unanswered", reason: "aborted" });
+	expect((await drafts())?.[String(beforeStop.answer)]?.status).toBe("cancelled");
+	await answered(queued);
+	await agent.deliver();
+	expect(textCalls().map(([, text]) => text)).toEqual([expect.any(String), "Stopped.", "Fresh answer"]);
 });
 
 // #33 / ADR 0007: input after a transport claim cannot retract that send or overtake it.

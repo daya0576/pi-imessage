@@ -1,6 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDoc, type Harness } from "@earendil-works/pi-durable";
-import type { MessageSender } from "../transport/send.ts";
+import { defineDoc, type Harness, type TaskId } from "@earendil-works/pi-durable";
+import { classifySendError, type MessageSender } from "../transport/send.ts";
 import type { DeliveryStatus } from "./replies.ts";
 
 export type DirectSendInput = { chatGuid: string; requestId: string; text?: string; filePath?: string };
@@ -12,9 +12,15 @@ export type DirectSendReceipt = {
 	textStatus: DeliveryStatus | "not_attempted" | null;
 	fileStatus: DeliveryStatus | "not_attempted" | null;
 };
+export type DirectSendOptions = { ephemeral?: boolean; respectAllowlist?: boolean; recordInChat?: boolean };
 
-/** Receipts only: no background worker or automatic retry of explicit sends. */
-export const DirectSends = defineDoc<{ requests: DirectSendReceipt[] }>({
+export const DirectSends = defineDoc<{
+	requests: DirectSendReceipt[];
+	/** Only the last native task ID per chat, for ordering concurrent admissions. */
+	tails?: Record<string, TaskId>;
+	nextRetryAt?: number;
+	cooldownUntil?: number;
+}>({
 	kind: "imessage.direct-sends",
 	version: 1,
 	scope: "session",
@@ -22,62 +28,54 @@ export const DirectSends = defineDoc<{ requests: DirectSendReceipt[] }>({
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 128,
 });
 
-export async function deliverDirect(harness: Harness, input: DirectSendInput, sender: MessageSender) {
+export function directReceipt(requests: DirectSendReceipt[], input: DirectSendInput) {
 	const { chatGuid, requestId } = input;
 	const text = input.text || null;
 	const filePath = input.filePath || null;
 	if (!chatGuid.trim() || !requestId.trim() || (!text && !filePath))
 		throw new Error("Chat GUID, request ID and text or file path are required");
+	const existing = requests.find((send) => send.chatGuid === chatGuid && send.requestId === requestId);
+	if (existing) {
+		if (existing.text !== text || existing.filePath !== filePath)
+			throw new Error("Send request ID was already used with different content");
+		return { existing: true, receipt: existing };
+	}
+	const receipt: DirectSendReceipt = {
+		chatGuid,
+		requestId,
+		text,
+		filePath,
+		textStatus: text ? "retrying" : null,
+		fileStatus: filePath ? (text ? "not_attempted" : "retrying") : null,
+	};
+	requests.push(receipt);
+	return { existing: false, receipt: requests[requests.length - 1] };
+}
+
+/** Transient notices have no task. Skip them while formal deliveries are pending. */
+export async function sendNotice(harness: Harness, input: DirectSendInput, sender: MessageSender) {
+	const { chatGuid, requestId, text } = input;
+	if (!text || input.filePath) throw new Error("Notices require text only");
 	const accepted = await harness.commit(async (tx) => {
 		const sends = await tx.doc(DirectSends);
-		const existing = sends.requests.find(
-			(send) => send.chatGuid === chatGuid && send.requestId === requestId,
-		);
-		if (existing) {
-			if (existing.text !== text || existing.filePath !== filePath)
-				throw new Error("Send request ID was already used with different content");
-			return { claimed: false, receipt: { ...existing } };
+		const { existing, receipt } = directReceipt(sends.requests, input);
+		if (existing) return { ...receipt };
+		if (sends.tails?.[`chat:${chatGuid}`] || (sends.cooldownUntil ?? 0) > Date.now()) {
+			receipt.textStatus = "not_attempted";
+			return { ...receipt };
 		}
-		const receipt: DirectSendReceipt = {
-			chatGuid,
-			requestId,
-			text,
-			filePath,
-			textStatus: text ? "not_attempted" : null,
-			fileStatus: filePath ? "not_attempted" : null,
-		};
-		sends.requests.push(receipt);
-		return { claimed: true, receipt: { ...receipt } };
+		receipt.textStatus = "sending";
 	}, BACKGROUND_CONTEXT);
-	if (!accepted.claimed) return accepted.receipt;
-	let receipt = accepted.receipt;
-
-	async function setStatus(part: "textStatus" | "fileStatus", status: DeliveryStatus) {
-		receipt = await harness.commit(async (tx) => {
-			const sends = await tx.doc(DirectSends);
-			const record = sends.requests.find(
-				(send) => send.chatGuid === chatGuid && send.requestId === requestId,
-			);
-			if (!record) throw new Error("Direct send receipt is missing");
-			record[part] = status;
-			return { ...record };
-		}, BACKGROUND_CONTEXT);
+	if (accepted) return accepted;
+	let status: DeliveryStatus | "not_attempted" = "sent";
+	try {
+		await sender.sendMessage(chatGuid, text);
+	} catch (error) {
+		status = classifySendError(error).kind === "pre_send" ? "not_attempted" : "unknown";
 	}
-	async function attempt(part: "textStatus" | "fileStatus", send: () => Promise<void>) {
-		await setStatus(part, "sending");
-		let status: DeliveryStatus = "sent";
-		try {
-			await send();
-		} catch {
-			status = "unknown";
-		}
-		await setStatus(part, status);
-		if (status === "unknown") console.warn("Direct delivery unknown", chatGuid, requestId, part);
-		return status;
-	}
-	// Explicit sends are plain text, independent of automatic reply settings.
-	if (text && (await attempt("textStatus", () => sender.sendMessage(chatGuid, text))) !== "sent")
-		return receipt;
-	if (filePath) await attempt("fileStatus", () => sender.sendAttachment(chatGuid, filePath));
-	return receipt;
+	return harness.commit(async (tx) => {
+		const { receipt } = directReceipt((await tx.doc(DirectSends)).requests, { chatGuid, requestId, text });
+		receipt.textStatus = status;
+		return { ...receipt };
+	}, BACKGROUND_CONTEXT);
 }

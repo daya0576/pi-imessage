@@ -1,6 +1,5 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
-	AssistantEntry,
 	type Conversation,
 	type ConversationId,
 	configure,
@@ -17,8 +16,7 @@ import {
 	type Tx,
 } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
-import { finalReplyText } from "../extensions/final-text.ts";
-import { Deliveries } from "./replies.ts";
+import { cancelDrafts } from "./replies.ts";
 
 export type RunRecord = {
 	chatGuid: string;
@@ -63,25 +61,7 @@ async function finish(tx: Tx, taskId: TaskId, stopped: boolean, now: number) {
 	const run = (await tx.doc(Runs)).items.find((item) => item.taskId === taskId);
 	if (!run || run.status === "ended") return;
 	if (stopped) {
-		// Withdraw answers that were not claimed for sending; a claimed send cannot be retracted.
-		const deliveries = await tx.doc(Deliveries, run.conversationId);
-		const entries = await tx.scanEntries(
-			{
-				conversationId: run.conversationId,
-				...(deliveries.scanned === undefined ? {} : { minEntryId: deliveries.scanned }),
-			},
-			1000,
-		);
-		for (const entry of entries.items) {
-			const key = String(entry.id);
-			if (!AssistantEntry.is(entry) || !finalReplyText(entry.model?.[0]) || deliveries.answers[key]) continue;
-			if (deliveries.drafts?.[key] && deliveries.drafts[key].status !== "held") continue;
-			deliveries.drafts ??= {};
-			deliveries.drafts[key] = { status: "cancelled" };
-		}
-		const drafts = deliveries.drafts ?? {};
-		for (const [key, draft] of Object.entries(drafts))
-			if (draft.status === "held") drafts[key] = { status: "cancelled" };
+		await cancelDrafts(tx, run.conversationId);
 		run.endReason = "stopped";
 	}
 	run.endReason ??= now >= run.deadline ? "deadline" : "finished";

@@ -360,7 +360,7 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 	};
 }
 
-/** Reuse at-most-once direct-send receipts; never retry unknown external effects. */
+/** Reuse durable direct-send receipts; retry confirmed-unsent items in order. */
 export async function deliverScheduled(
 	harness: Harness,
 	send: (input: DirectSendInput) => Promise<DirectSendReceipt>,
@@ -371,7 +371,9 @@ export async function deliverScheduled(
 		await send(item);
 		await harness.commit(async (tx) => {
 			const outbox = await tx.doc(ScheduledOutbox);
-			outbox.items = outbox.items.filter((queued) => queued.requestId !== item.requestId);
+			outbox.items = outbox.items.filter(
+				(queued) => queued.requestId !== item.requestId || queued.chatGuid !== item.chatGuid,
+			);
 		}, BACKGROUND_CONTEXT);
 	}
 }

@@ -22,7 +22,12 @@ import { homedir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { promisify } from "node:util";
 import type { Settings } from "../config/settings.ts";
-import { sendRichTextMessage } from "./rich-text.ts";
+import {
+	type DeliveryFailureKind,
+	readDeliveryErrorMeta,
+	sendRichTextMessage,
+	tagDeliveryError,
+} from "./rich-text.ts";
 
 type RichTextSettings = Settings["richText"];
 
@@ -107,6 +112,14 @@ end tell`;
  *
  * Returns the staged path; caller is responsible for cleanup after send.
  */
+function sanitizedAttachmentName(filePath: string): string {
+	const ext = extname(filePath);
+	const base = basename(filePath, ext)
+		.replace(/[^A-Za-z0-9._-]/g, "_")
+		.slice(0, 40);
+	return `${base}${ext}`;
+}
+
 async function stageAttachment(
 	sourcePath: string,
 	attachmentsRoot: string,
@@ -118,11 +131,10 @@ async function stageAttachment(
 
 	const stagingDirectory = join(attachmentsRoot, "pi-imessage");
 	await mkdir(stagingDirectory, { recursive: true, mode: 0o755 });
-	const ext = extname(sourcePath);
-	const base = basename(sourcePath, ext)
-		.replace(/[^A-Za-z0-9._-]/g, "_")
-		.slice(0, 40);
-	const stagedPath = join(stagingDirectory, `${Date.now()}-${randomUUID().slice(0, 8)}-${base}${ext}`);
+	const stagedPath = join(
+		stagingDirectory,
+		`${Date.now()}-${randomUUID()}-${sanitizedAttachmentName(sourcePath)}`,
+	);
 	await copyFile(sourcePath, stagedPath);
 	return {
 		stagedPath,
@@ -146,19 +158,20 @@ interface AttachmentStatus {
 /** Poll chat.db until the staged attachment finishes transferring (or times out). */
 async function verifyAttachmentSent(
 	stagedPath: string,
+	chatGuid: string,
 	timeoutMs: number,
 	dbPath: string,
 ): Promise<AttachmentStatus & { ok: boolean; detail: string }> {
 	const stagedBase = basename(stagedPath);
 	// filename in chat.db can be stored as absolute path or "~/Library/Messages/Attachments/...",
 	// so match on the unique basename we generated (Date.now() + UUID prefix).
+	const suffix = `/${stagedBase}`.replaceAll("'", "''");
 	const sql = `SELECT a.ROWID AS attachment_id, a.transfer_state, m.is_sent, m.error
-		FROM attachment a
-		LEFT JOIN message_attachment_join j ON j.attachment_id = a.ROWID
-		LEFT JOIN message m ON m.ROWID = j.message_id
-		WHERE a.filename LIKE '%${stagedBase.replace(/'/g, "''")}'
-		ORDER BY a.ROWID DESC
-		LIMIT 1;`;
+ FROM attachment a JOIN message_attachment_join j ON j.attachment_id=a.ROWID
+ JOIN message m ON m.ROWID=j.message_id JOIN chat_message_join cm ON cm.message_id=m.ROWID
+ JOIN chat c ON c.ROWID=cm.chat_id
+ WHERE m.is_from_me=1 AND c.guid='${chatGuid.replaceAll("'", "''")}'
+ AND substr(a.filename,-length('${suffix}'))='${suffix}' ORDER BY a.ROWID DESC LIMIT 2;`;
 
 	const deadline = Date.now() + timeoutMs;
 	let last: AttachmentStatus = { attachmentId: null, transferState: null, isSent: null, error: null };
@@ -167,7 +180,7 @@ async function verifyAttachmentSent(
 		try {
 			const { stdout } = await execFileAsync("sqlite3", ["-json", dbPath, sql], { timeout: 5_000 });
 			const rows = stdout.trim() ? (JSON.parse(stdout) as Array<Record<string, number | null>>) : [];
-			const row = rows[0];
+			const row = rows.length === 1 ? rows[0] : undefined;
 			if (row) {
 				last = {
 					attachmentId: (row.attachment_id as number) ?? null,
@@ -176,7 +189,7 @@ async function verifyAttachmentSent(
 					error: (row.error as number) ?? null,
 				};
 				// transfer_state: 5 = transferred, 6 = failed, other = in-progress/pending
-				if (last.transferState === 5 && last.isSent === 1) {
+				if (last.transferState === 5 && last.isSent === 1 && last.error === 0) {
 					return {
 						ok: true,
 						detail: `attachment_id=${last.attachmentId} transfer_state=5 is_sent=1`,
@@ -261,6 +274,36 @@ end tell`;
 	}
 }
 
+// A failed execFile message includes the full script and user-controlled body.
+// Only the subprocess's own diagnostic can identify a launch failure.
+const SPAWN_ERRORS = new Set(["ENOENT", "EACCES", "EAGAIN", "ENOMEM", "EMFILE", "ENFILE"]);
+export function classifySendError(error: unknown): {
+	kind: DeliveryFailureKind;
+	maxAttempts?: number;
+	stagedName?: string;
+} {
+	const meta = readDeliveryErrorMeta(error);
+	if (meta?.kind) return { ...meta, kind: meta.kind };
+	return { kind: "uncertain" };
+}
+
+async function sendScript(script: string, stagedName?: string) {
+	try {
+		await execFileAsync("osascript", ["-e", script], { timeout: SCRIPT_TIMEOUT_MS });
+	} catch (error) {
+		const result = error as NodeJS.ErrnoException & { stderr?: string; killed?: boolean; signal?: string };
+		const spawnFailed = result?.syscall === "spawn osascript" && SPAWN_ERRORS.has(result.code ?? "");
+		const launchFailed =
+			typeof result?.stderr === "string" &&
+			/\(-(10827|10810|10811|10813|10814|10822|10823|1743)\)\s*$/.test(result.stderr);
+		const safe = !result?.killed && !result?.signal && (spawnFailed || launchFailed);
+		throw tagDeliveryError(error, {
+			kind: safe ? "pre_send" : "uncertain",
+			...(stagedName ? { stagedName } : {}),
+		});
+	}
+}
+
 // ── Public API ────────────────────────────────────────────────────────────────
 
 export interface MessageSender {
@@ -286,7 +329,7 @@ export function createMessageSender(
 				return;
 			}
 			const script = buildSendScript(chatGuid, text);
-			await execFileAsync("osascript", ["-e", script], { timeout: SCRIPT_TIMEOUT_MS });
+			await sendScript(script);
 			console.log(
 				`[send] sent to ${chatGuid} mode=${mode} duration_ms=${Date.now() - startTime}: "${text.substring(0, 60)}"`,
 			);
@@ -294,23 +337,37 @@ export function createMessageSender(
 
 		async sendAttachment(chatGuid: string, filePath: string): Promise<void> {
 			const startTime = Date.now();
-			accessSync(filePath, constants.R_OK);
 			const origName = basename(filePath);
-			console.log(`[send] start: ${chatGuid} mode=attachment file=${origName}`);
-
-			const { stagedPath, cleanup } = await stageAttachment(filePath, attachmentsRoot);
+			let stagedPath: string;
+			let cleanup: () => Promise<void>;
+			try {
+				accessSync(filePath, constants.R_OK);
+				console.log(`[send] start: ${chatGuid} mode=attachment file=${origName}`);
+				({ stagedPath, cleanup } = await stageAttachment(filePath, attachmentsRoot));
+			} catch (error) {
+				throw tagDeliveryError(error, { kind: "pre_send", maxAttempts: 3 });
+			}
 			const staged = stagedPath !== filePath;
+			const stagedName = basename(stagedPath);
 			if (staged) {
-				console.log(`[send] staged attachment for imagent: ${basename(stagedPath)}`);
+				console.log(`[send] staged attachment for imagent: ${stagedName}`);
 			}
 
 			try {
 				const script = buildSendAttachmentScript(chatGuid, stagedPath);
-				await execFileAsync("osascript", ["-e", script], { timeout: SCRIPT_TIMEOUT_MS });
+				await sendScript(script, stagedName);
 
-				const status = await verifyAttachmentSent(stagedPath, ATTACHMENT_VERIFY_TIMEOUT_MS, dbPath);
+				const status = await verifyAttachmentSent(stagedPath, chatGuid, ATTACHMENT_VERIFY_TIMEOUT_MS, dbPath);
 				if (!status.ok) {
-					throw new Error(`attachment send failed for ${origName}: ${status.detail}`);
+					// A timeout, a missing row or a message error alone never authorizes a resend.
+					// State 6 is a terminal rejection only for this attempt's unique staged copy.
+					const confirmedUnsent =
+						staged && status.attachmentId !== null && status.transferState === 6 && status.isSent === 0;
+					throw tagDeliveryError(new Error(`attachment send failed for ${origName}: ${status.detail}`), {
+						kind: confirmedUnsent ? "pre_send" : "uncertain",
+						stagedName,
+						...(confirmedUnsent ? { maxAttempts: 3 } : {}),
+					});
 				}
 				console.log(
 					`[send] sent attachment to ${chatGuid} duration_ms=${Date.now() - startTime}: "${origName}" (${status.detail})`,

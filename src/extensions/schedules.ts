@@ -26,7 +26,7 @@ export type WorkspaceExtension = Extension & {
 
 /** Business state and outgoing items can be committed together by a native extension task. */
 export const ScheduledOutbox = defineDoc<{
-	items: { chatGuid: string; requestId: string; text: string }[];
+	items: { chatGuid: string; requestId: string; text?: string; filePath?: string }[];
 }>({
 	kind: "imessage.scheduled-outbox",
 	version: 1,

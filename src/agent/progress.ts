@@ -16,7 +16,8 @@ import { isReplyEnabled, readSettings } from "../config/settings.ts";
 import { interimText } from "../extensions/final-text.ts";
 import type { MessageSender } from "../transport/send.ts";
 import { Chats, interimEnabled, progressEnabled } from "./chats.ts";
-import { deliverDirect } from "./direct-send.ts";
+import { DELIVERY_KIND } from "./delivery-recovery.ts";
+import { sendNotice } from "./direct-send.ts";
 import { argumentSummary, commandPreview, formatProgress, type ProgressEvent } from "./progress-format.ts";
 import { Runs } from "./run.ts";
 
@@ -105,11 +106,7 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 		notice.chatGuid = chatGuid;
 		notice.request = request;
 		const text = formatProgress(request);
-		const receipt = await deliverDirect(
-			harness,
-			{ chatGuid, requestId: `progress:${task.id}`, text },
-			sender,
-		);
+		const receipt = await sendNotice(harness, { chatGuid, requestId: `progress:${task.id}`, text }, sender);
 		if (receipt.textStatus === "unknown") console.warn("Progress delivery unknown", task.id, chatGuid);
 	}
 	/** The model's own words between tool calls, sent before that call's notices. */
@@ -125,11 +122,7 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 		)?.chatGuid;
 		if (!chatGuid || !isReplyEnabled(settings, chatGuid) || !interimEnabled(settings, chats, chatGuid))
 			return;
-		const receipt = await deliverDirect(
-			harness,
-			{ chatGuid, requestId: `interim:${entry.id}`, text },
-			sender,
-		);
+		const receipt = await sendNotice(harness, { chatGuid, requestId: `interim:${entry.id}`, text }, sender);
 		if (receipt.textStatus === "unknown") console.warn("Interim delivery unknown", entry.id, chatGuid);
 	}
 	async function settled(task: TaskRecord<JsonValue, JsonValue, JsonValue>, notice: Notice, elapsed: number) {
@@ -155,7 +148,7 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 			success = message?.role === "toolResult" && !message.isError;
 		}
 		const text = formatProgress({ ...notice.request, phase: "response", success, elapsedMs: elapsed });
-		const receipt = await deliverDirect(
+		const receipt = await sendNotice(
 			harness,
 			{
 				chatGuid: notice.chatGuid,
@@ -180,7 +173,12 @@ export async function startProgress(harness: Harness, workingDir: string, sender
 					});
 			}
 			for (const change of changes) {
-				if (change.type !== "task" || change.value.kind === "pi.generation") continue;
+				if (
+					change.type !== "task" ||
+					change.value.kind === "pi.generation" ||
+					change.value.kind === DELIVERY_KIND
+				)
+					continue;
 				const task = change.value;
 				if (task.state.status === "terminal") {
 					seen.delete(task.id);

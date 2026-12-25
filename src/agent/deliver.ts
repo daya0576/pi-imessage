@@ -11,8 +11,10 @@ import {
 import { finalReplyText, interimText } from "../extensions/final-text.ts";
 import type { MessageSender } from "../transport/send.ts";
 import { Chats } from "./chats.ts";
+import { type AdmitDelivery, firstReceipt } from "./delivery-recovery.ts";
 import { DirectSends } from "./direct-send.ts";
-import { Deliveries, type DeliveryStatus } from "./replies.ts";
+import { groupReply } from "./reconcile.ts";
+import { Deliveries } from "./replies.ts";
 import { RUN_RECORD, Runs, runRecord } from "./run.ts";
 
 export type SendText = MessageSender["sendMessage"];
@@ -74,19 +76,19 @@ async function deliverAnswer(
 	storage: Storage,
 	target: Target,
 	answerId: EntryId,
-	send: SendText,
+	admit: AdmitDelivery,
 ) {
 	const { conversationId } = target;
 	const claim = await harness.commit(async (tx) => {
 		const entry = await tx.entry(AssistantEntry, answerId);
-		const text = finalReplyText(entry?.model?.[0]);
+		const original = finalReplyText(entry?.model?.[0]);
 		const deliveries = await tx.doc(Deliveries, conversationId);
 		const key = String(answerId);
 		const decided = () => {
 			if (deliveries.scanned === undefined || deliveries.scanned < answerId) deliveries.scanned = answerId;
 			return true;
 		};
-		if (!text || deliveries.answers[key] || deliveries.drafts?.[key]) return { decided: decided() };
+		if (!original || deliveries.answers[key] || deliveries.drafts?.[key]) return { decided: decided() };
 
 		// The owning Session serializes admission with this claim. Read committed native submissions,
 		// not arbitrary user entries: passive logs and /run continuation text are not new human input.
@@ -109,9 +111,26 @@ async function deliverAnswer(
 		// Do not overtake an earlier in-flight send in this chat.
 		if (Object.values(deliveries.answers).includes("sending")) return { decided: false };
 
-		// The same text already went out beside a tool call in this turn: the user has seen it.
+		const drafts = deliveries.drafts ?? {};
+		const held = Object.keys(drafts).filter((id) => drafts[id].status === "held" && Number(id) < answerId);
+		const group = target.chat === undefined && target.chatGuid.includes(";+;");
+		const pending = new Map<string, string>();
+		if (group) {
+			for (const id of held) {
+				const draft = await tx.entry(AssistantEntry, Number(id) as EntryId);
+				pending.set(id, finalReplyText(draft?.model?.[0]) ?? "");
+			}
+		}
+		const text = group ? groupReply(original, pending) : original;
+		if (!text) {
+			deliveries.drafts ??= {};
+			deliveries.drafts[key] = { status: "held", reason: "incomplete_reconciliation" };
+			return { decided: decided() };
+		}
+
+		// An identical interim in this turn may already have reached Messages.
 		const sends = (await tx.doc(DirectSends)).requests;
-		let echoed: "sent" | "sending" | undefined;
+		let echoed: "sent" | "sending" | "unknown" | undefined;
 		let turnCursor: Cursor | undefined;
 		do {
 			const page = await tx.scanEntries({ conversationId, maxEntryId: answerId }, 100, turnCursor);
@@ -124,7 +143,7 @@ async function deliverAnswer(
 				const status = sends.find(
 					(send) => send.chatGuid === target.chatGuid && send.requestId === `interim:${entry.id}`,
 				)?.textStatus;
-				if (status === "sent" || status === "sending") echoed = status;
+				if (status === "sent" || status === "sending" || status === "unknown") echoed = status;
 				if (echoed) break;
 			}
 			turnCursor = echoed ? undefined : page.next;
@@ -132,30 +151,27 @@ async function deliverAnswer(
 		// Wait for that send to settle instead of racing it.
 		if (echoed === "sending") return { decided: false };
 
-		// Finals are claimed in order, so the only earlier unsent ones are held drafts; this answer replaces them.
-		const drafts = deliveries.drafts ?? {};
-		for (const [previous, draft] of Object.entries(drafts))
-			if (draft.status === "held" && Number(previous) < answerId)
-				drafts[previous] = { status: "superseded", replacement: answerId };
-		deliveries.answers[key] = echoed ?? "sending";
-		return { decided: decided(), text, echoed: echoed === "sent" };
+		// The replacement and its exact transport text become durable together.
+		for (const previous of held) drafts[previous] = { status: "superseded", replacement: answerId };
+		deliveries.answers[key] = echoed ?? "retrying";
+		const task = echoed
+			? undefined
+			: await admit(tx, {
+					kind: "reply",
+					...(text !== original ? { reconciledText: text } : {}),
+					conversationId,
+					answerId,
+					chatGuid: target.chatGuid,
+					...(target.chat !== undefined ? { chat: target.chat } : {}),
+				});
+		return { decided: decided(), text, task, echoed };
 	}, BACKGROUND_CONTEXT);
 	if (!claim.text) return claim.decided;
-
-	let status: DeliveryStatus = "sent";
-	if (claim.echoed) console.log("Reply already sent as interim", conversationId, String(answerId));
-	else {
-		try {
-			await send(target.chatGuid, claim.text);
-		} catch {
-			// A throwing transport may already have sent. Never retry it automatically.
-			status = "unknown";
-		}
-		await harness.commit(async (tx) => {
-			(await tx.doc(Deliveries, conversationId)).answers[String(answerId)] = status;
-		}, BACKGROUND_CONTEXT);
-		if (status === "unknown") console.warn("Reply delivery unknown", conversationId, String(answerId));
+	if (!claim.echoed) {
+		await firstReceipt(harness, claim.task);
+		return true;
 	}
+	const status = claim.echoed;
 	if (target.chat !== undefined) {
 		// A queued write never splits a turn that is running in the chat conversation.
 		const chat = await harness.conversation(target.chat, BACKGROUND_CONTEXT);
@@ -175,7 +191,7 @@ async function deliverAnswer(
 export async function deliverReplies(
 	harness: Harness,
 	storage: Storage,
-	send: SendText,
+	admit: AdmitDelivery,
 	enabled: (chatGuid: string) => boolean,
 ) {
 	for (const target of await targets(harness)) {
@@ -195,6 +211,6 @@ export async function deliverReplies(
 			cursor = page.next;
 		} while (cursor);
 		for (const answerId of answers.reverse())
-			if (!(await deliverAnswer(harness, storage, target, answerId, send))) break;
+			if (!(await deliverAnswer(harness, storage, target, answerId, admit))) break;
 	}
 }
