@@ -24,7 +24,7 @@ export const Chats = defineDoc<{ items: ChatRecord[] }>({
 	version: 1,
 	scope: "session",
 	initial: () => ({ items: [] }),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
 });
 
 export const WatchCursor = defineDoc<{ rowid?: number }>({
@@ -32,7 +32,7 @@ export const WatchCursor = defineDoc<{ rowid?: number }>({
 	version: 1,
 	scope: "session",
 	initial: () => ({}),
-	checkpointWhen: () => false,
+	checkpointWhen: () => true,
 });
 
 export type AgentDefaults = { model: ModelRef; thinkingLevel?: ModelThinkingLevel };

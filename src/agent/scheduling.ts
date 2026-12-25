@@ -2,6 +2,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import {
 	type ConversationId,
+	type Cursor,
 	configure,
 	defineDoc,
 	defineExtension,
@@ -24,8 +25,9 @@ export const EXECUTION_KIND = "imessage.scheduled-execution";
 type Schedule = {
 	id: string;
 	name: string;
+	group?: string;
+	description?: string;
 	kind: string;
-	enabled: boolean;
 	intervalMs?: number;
 	time?: string;
 	timezone?: string;
@@ -42,7 +44,7 @@ export const Schedules = defineDoc<{ items: Schedule[] }>({
 	version: 1,
 	scope: "session",
 	initial: () => ({ items: [] }),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
 });
 
 export const RunRequests = defineDoc<{
@@ -59,7 +61,7 @@ export const RunRequests = defineDoc<{
 	version: 1,
 	scope: "session",
 	initial: () => ({ items: [] }),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
 });
 
 function nextAt(schedule: Schedule, previous: number, now: number) {
@@ -145,28 +147,30 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 						return { status: "terminal", outcome: { status: "completed", result: null } };
 					const now = runtime.now();
 					const beforeToday = schedule.time !== undefined && now < dailyTime(schedule.time, now);
-					if (!schedule.enabled)
-						return task.input.requestId
-							? { status: "terminal", outcome: { status: "completed", result: null } }
-							: { status: "running", checkpoint: { phase: "sleep", at: nextAt(schedule, at, now) } };
 					if (!task.input.requestId && beforeToday)
 						return { status: "running", checkpoint: { phase: "sleep", at: nextAt(schedule, at, now) } };
-					// All triggers of a job share its non-overlap boundary.
-					for (const status of ["pending", "running", "waiting", "sleeping", "completing"] as const) {
-						const existing = (
-							await tx.scanTasks({ conversationId: schedule.conversationId, kind: EXECUTION_KIND, status }, 1)
-						).items[0];
-						if (existing)
-							return {
-								status: "waiting",
-								checkpoint: {
-									phase: task.input.requestId ? "retry" : "advance",
-									at,
-									execution: existing.id as TaskId<ExecutionResult>,
-								},
-								on: [existing.id],
-								policy: "allSettled",
-							};
+					// All triggers of a job share its non-overlap boundary. Scan by status alone so
+					// SQLite uses tasks_by_status instead of walking every historical run in the chat.
+					for (const status of ["pending", "running", "waiting", "completing", "sleeping"] as const) {
+						let cursor: Cursor | undefined;
+						do {
+							const page = await tx.scanTasks({ status }, 100, cursor);
+							const existing = page.items.find(
+								(item) => item.conversationId === schedule.conversationId && item.kind === EXECUTION_KIND,
+							);
+							if (existing)
+								return {
+									status: "waiting",
+									checkpoint: {
+										phase: task.input.requestId ? "retry" : "advance",
+										at,
+										execution: existing.id as TaskId<ExecutionResult>,
+									},
+									on: [existing.id],
+									policy: "allSettled",
+								};
+							cursor = page.next;
+						} while (cursor);
 					}
 					const execution = await tx.createTask(
 						Execution,
@@ -203,7 +207,7 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 				}
 				await runtime.commit(async (tx) => {
 					const schedule = (await tx.doc(Schedules)).items.find((item) => item.id === task.input.jobId);
-					if (!schedule) throw new Error("Scheduled job is missing");
+					if (!schedule) return { status: "terminal", outcome: { status: "completed", result: null } };
 					const execution = await tx.task(task.state.checkpoint.execution);
 					const outcome = execution?.state.outcome;
 					const result = outcome?.status === "completed" ? outcome.result : undefined;
@@ -231,7 +235,7 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 		async initialize(extensions: readonly WorkspaceExtension[], transaction?: Tx, publish?: () => void) {
 			validateSchedules(extensions);
 			const timezone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
-			// Framework-owned jobs without a definition (the retired six-hour compaction) are removed.
+			// Undeclared schedules are permanently removed; sleeping timers are aborted after commit.
 			const removed: TaskId[] = [];
 			const initialize = async (tx: Tx) => {
 				const state = await tx.doc(Schedules);
@@ -239,20 +243,30 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 					initialize?: (tx: Tx, conversationId: ConversationId) => Promise<void>;
 				})[] = [
 					...extensions.flatMap((extension) =>
-						(extension.schedules ?? []).map(({ task, initialize, ...schedule }) => ({
-							...schedule,
+						(extension.schedules ?? []).map((schedule) => ({
+							id: schedule.id,
+							name: schedule.name,
+							...(schedule.group?.trim() ? { group: schedule.group.trim() } : {}),
+							...(schedule.description?.trim() ? { description: schedule.description.trim() } : {}),
 							kind: schedule.kind ?? "custom",
+							...(schedule.time !== undefined ? { time: schedule.time } : {}),
+							...(schedule.intervalMs !== undefined ? { intervalMs: schedule.intervalMs } : {}),
+							...(schedule.chatGuid !== undefined ? { chatGuid: schedule.chatGuid } : {}),
+							...(schedule.input !== undefined ? { input: schedule.input } : {}),
 							extension: extension.name,
-							execution: task,
+							execution: schedule.task,
 							timezone,
-							initialize,
+							initialize: schedule.initialize,
 						})),
 					),
 				];
 				for (const { initialize: initializeBusiness, ...definition } of definitions) {
 					const found = state.items.find((item) => item.id === definition.id);
 					if (found) {
-						// Clear old cadence when an extension switches between daily and interval scheduling.
+						// Clear old cadence and legacy enabled flag when updating an existing schedule.
+						delete (found as { enabled?: boolean }).enabled;
+						delete found.group;
+						delete found.description;
 						delete found.time;
 						delete found.intervalMs;
 						delete found.input;
@@ -276,15 +290,17 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 					state.items.push({ ...definition, conversationId: conversation.id, taskId });
 				}
 				const ids = new Set(definitions.map((definition) => definition.id));
-				// Workspace jobs stay disabled with their history; framework jobs leave the view.
-				for (const item of state.items) if (!ids.has(item.id)) item.enabled = false;
-				for (const item of state.items.filter(
-					(item) => !ids.has(item.id) && item.extension === "scheduling",
-				)) {
+				for (const item of [...state.items]) {
+					if (ids.has(item.id)) continue;
 					state.items.splice(state.items.indexOf(item), 1);
 					removed.push(item.taskId);
 				}
 				const requests = await tx.doc(RunRequests);
+				for (const request of [...requests.items]) {
+					if (ids.has(request.jobId)) continue;
+					requests.items.splice(requests.items.indexOf(request), 1);
+					removed.push(request.taskId);
+				}
 				for (const extension of extensions)
 					for (const request of extension.runRequests ?? []) {
 						const existing = requests.items.find((item) => item.id === request.id);
@@ -295,7 +311,7 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 							continue;
 						}
 						const schedule = state.items.find((item) => item.id === request.scheduleId);
-						if (!schedule?.enabled) throw new Error("Run request target is unavailable");
+						if (!schedule) throw new Error("Run request target is unavailable");
 						if (schedule.manualRuns?.[request.id])
 							throw new Error("Run request ID belongs to a historical operator run");
 						const at = request.at === "now" ? Date.now() : request.at;
@@ -330,7 +346,16 @@ export function schedulingExtension(harness: Harness, defaults: AgentDefaults) {
 			} finally {
 				admissionReady = true;
 			}
-			for (const taskId of removed) await harness.abortTask(taskId, BACKGROUND_CONTEXT);
+			for (const taskId of removed) {
+				const task = await harness.getTask(taskId, BACKGROUND_CONTEXT);
+				const checkpoint = task?.state.checkpoint;
+				const phase =
+					checkpoint && typeof checkpoint === "object" && !Array.isArray(checkpoint)
+						? checkpoint.phase
+						: undefined;
+				// Let an already-admitted occurrence settle; Scheduler exits in advance once it finishes.
+				if (phase !== "advance" && phase !== "retry") await harness.abortTask(taskId, BACKGROUND_CONTEXT);
+			}
 		},
 	};
 }

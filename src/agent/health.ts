@@ -17,7 +17,7 @@ export const Sessions = defineDoc<{
 	version: 1,
 	scope: "session",
 	initial: () => ({ items: [] }),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
 });
 
 /** Explicit health checks create a fresh tool-less conversation each time and never deliver to a chat. */
@@ -26,7 +26,12 @@ export async function submitHealth(harness: Harness, defaults: AgentDefaults) {
 	const id = await harness.commit(async (tx) => {
 		const sessions = await tx.doc(Sessions);
 		const id = (await tx.createConversation({ ownership: { kind: "ownerless" } })).id;
-		await configure(tx, id, { ...defaults, tools: [], instructions: "Reply OK. Do not use tools." });
+		await configure(tx, id, {
+			...defaults,
+			extensions: [],
+			tools: [],
+			instructions: "Reply OK. Do not use tools.",
+		});
 		const found = sessions.items.find((item) => item.key === key);
 		if (found) found.conversationId = id;
 		else

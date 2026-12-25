@@ -38,7 +38,7 @@ export const Runs = defineDoc<{ items: RunRecord[] }>({
 	version: 1,
 	scope: "session",
 	initial: () => ({ items: [] }),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
 });
 
 /** Model-visible notes in the chat conversation about what happened in a run. */

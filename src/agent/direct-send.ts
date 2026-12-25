@@ -19,7 +19,7 @@ export const DirectSends = defineDoc<{ requests: DirectSendReceipt[] }>({
 	version: 1,
 	scope: "session",
 	initial: () => ({ requests: [] }),
-	checkpointWhen: () => false,
+	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 128,
 });
 
 export async function deliverDirect(harness: Harness, input: DirectSendInput, sender: MessageSender) {

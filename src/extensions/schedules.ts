@@ -5,8 +5,9 @@ import { type ConversationId, defineDoc, type Extension, type Tx } from "@earend
 export type WorkspaceSchedule = {
 	id: string;
 	name: string;
+	group?: string;
+	description?: string;
 	kind?: string;
-	enabled: boolean;
 	task: string;
 	time?: string;
 	intervalMs?: number;
@@ -31,7 +32,7 @@ export const ScheduledOutbox = defineDoc<{
 	version: 1,
 	scope: "session",
 	initial: () => ({ items: [] }),
-	checkpointWhen: () => false,
+	checkpointWhen: (value, _ops, info) => value.items.length === 0 || info.deltasSinceBase >= 32,
 });
 
 export function validateSchedules(extensions: readonly WorkspaceExtension[]) {
@@ -39,8 +40,13 @@ export function validateSchedules(extensions: readonly WorkspaceExtension[]) {
 	const requestIds = new Set<string>();
 	for (const extension of extensions) {
 		for (const schedule of extension.schedules ?? []) {
-			if (!schedule.id?.trim() || !schedule.name?.trim() || typeof schedule.enabled !== "boolean")
-				throw new Error("Schedule requires id, name and enabled");
+			if (!schedule.id?.trim() || !schedule.name?.trim()) throw new Error("Schedule requires id and name");
+			if (schedule.description !== undefined && typeof schedule.description !== "string")
+				throw new Error("Schedule description must be a string");
+			if (schedule.group !== undefined && typeof schedule.group !== "string")
+				throw new Error("Schedule group must be a string");
+			if ("enabled" in schedule && (schedule as { enabled?: unknown }).enabled !== true)
+				throw new Error("Schedules cannot be disabled; remove the schedule instead");
 			if (ids.has(schedule.id)) throw new Error(`Duplicate schedule ID: ${schedule.id}`);
 			ids.add(schedule.id);
 			if (!extension.tasks?.some((task) => task.definition.name === schedule.task))
@@ -62,8 +68,8 @@ export function validateSchedules(extensions: readonly WorkspaceExtension[]) {
 			)
 				throw new Error("Run request requires a unique nonempty ID");
 			requestIds.add(request.id);
-			if (!extension.schedules?.some((schedule) => schedule.id === request.scheduleId && schedule.enabled))
-				throw new Error("Run request must target an enabled schedule of its own extension");
+			if (!extension.schedules?.some((schedule) => schedule.id === request.scheduleId))
+				throw new Error("Run request must target a schedule of its own extension");
 			if (
 				request.at !== "now" &&
 				(!Number.isSafeInteger(request.at) || request.at < 0 || request.at > 8640000000000000)

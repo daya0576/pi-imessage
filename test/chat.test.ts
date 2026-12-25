@@ -594,9 +594,11 @@ it("starts quietly and wires default coding/image tools, model defaults and work
 	expect(resolved?.tools.find((tool) => tool.name === "read")?.description).toContain(
 		"Images are kept as file references",
 	);
-	// Code mode lists the callable tools for scripts; `models.*` is off.
-	expect(JSON.stringify(stream.mock.calls[0][1])).toContain("Tools scripts can call");
-	expect(JSON.stringify(stream.mock.calls[0][1])).not.toContain("models.classify");
+	// Code mode summarizes callable tools without repeating offered tool schemas; `models.*` is off.
+	const initialPrompt = JSON.stringify(stream.mock.calls[0][1]);
+	expect(initialPrompt).toContain("Tools scripts can call");
+	expect(initialPrompt).not.toContain("codemode tool declaration:");
+	expect(initialPrompt).not.toContain("models.classify");
 	expect(stream.mock.calls[0][2]).toMatchObject({
 		transport: "sse",
 		timeoutMs: 300_000,
