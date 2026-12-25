@@ -60,6 +60,8 @@ and IndexedDB-based workflows are not guaranteed by the synthetic fixture.
 Operations serialize per conversation, while other conversations remain
 independent. `/stop` and `/new` close the chat's owned browsers, including run/task
 child scopes, after aborting current work and before admitting the next boundary.
+An empty reset committed by a Durable task queues the same scoped browser cleanup
+at commit, ahead of subsequent browser actions. A handoff with text keeps the session.
 Host shutdown stops native work, closes owned sessions, then releases the native
 owner lock. Startup closes saved owned sessions after acquiring that lock, before
 resuming work.

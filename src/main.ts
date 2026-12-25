@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
-import { type Cursor, createRegistry, type Extension } from "@earendil-works/pi-durable";
+import { type Cursor, createRegistry, type Extension, ResetEntry } from "@earendil-works/pi-durable";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import {
@@ -24,6 +24,7 @@ import {
 } from "./agent/direct-send.ts";
 import { openHarness } from "./agent/harness.ts";
 import { submitHealth } from "./agent/health.ts";
+import { modelRetryExtension } from "./agent/model-retry.ts";
 import { openModels, readDefaults, requestSettings, withModelPolicy } from "./agent/models.ts";
 import { startProgress } from "./agent/progress.ts";
 import { loadPrompt } from "./agent/prompt.ts";
@@ -103,6 +104,9 @@ export async function startService(
 	const codemode = createCodemode();
 	const sender = { sendMessage: options.send, sendAttachment: options.sendAttachment };
 	const delivery = deliveryExtension(options.workingDir, sender);
+	const retry = modelRetryExtension(options.workingDir, delivery.admit, (input) =>
+		sendNotice(harness, input, sender),
+	);
 	const closeResources = async () => {
 		await codemode.close();
 		await browser.close();
@@ -114,6 +118,7 @@ export async function startService(
 		const defer = <T extends Extension>(extension: T) => deferRare(extension, extraOffered);
 		const extensions = [
 			delivery.extension,
+			retry.extension,
 			await loadPrompt(options.workingDir, options.agentDir),
 			...(!options.extensions
 				? [
@@ -218,6 +223,19 @@ export async function startService(
 			)
 				throw new Error(`Missing extension for unfinished schedule: ${saved.id}`);
 		}
+		// Tasks can commit an empty reset directly. Commands close browsers before resetting,
+		// and a model handoff (reset with text) keeps its session.
+		harness.observeCommits({
+			advance({ changes }) {
+				for (const change of changes) {
+					if (change.type !== "entry") continue;
+					const entry = change.value;
+					if (ResetEntry.is(entry) && entry.byTaskId !== undefined && !entry.model)
+						browser.reset(entry.conversationId);
+				}
+			},
+			end() {},
+		});
 		await scheduling.initialize(activeExtensions);
 		await recoverSending(harness);
 		progress = await startProgress(harness, options.workingDir, sender);
@@ -340,7 +358,7 @@ export async function startService(
 				const enabled = isReplyEnabled(settings, snapshot.chatGuid);
 				if (!enabled && !logDisabled) throw new Error("Chat is disabled");
 				if (enabled && isCommand(snapshot.text)) throw new Error("Slash commands go through command()");
-				return submitMessage(harness, defaults, snapshot, enabled);
+				return submitMessage(harness, defaults, snapshot, enabled ? retry.task : undefined);
 			});
 		},
 		/** Records the command once by its source GUID, then runs it; an interrupted command is not replayed. */
@@ -350,7 +368,7 @@ export async function startService(
 				if (!isCommand(snapshot.text)) throw new Error("A slash command is required");
 				const settings = await readSettings(options.workingDir);
 				if (!isReplyEnabled(settings, snapshot.chatGuid)) {
-					await submitMessage(harness, defaults, snapshot, false);
+					await submitMessage(harness, defaults, snapshot);
 					return;
 				}
 				const conversation = await chatConversation(harness, defaults, snapshot.chatGuid);
@@ -365,7 +383,7 @@ export async function startService(
 					{
 						type: "write",
 						requestId: snapshot.guid,
-						entry: { kind: "imessage.command", data: { text: snapshot.text } },
+						entry: { kind: "imessage.command", data: { text: snapshot.text, timestamp: Date.now() } },
 					},
 					BACKGROUND_CONTEXT,
 				);

@@ -9,6 +9,7 @@ import {
 	UserEntry,
 } from "@earendil-works/pi-durable";
 import type { Settings } from "../config/settings.ts";
+import { ModelRetry, outstanding, type RetryTask } from "./model-retry.ts";
 import { activeRun, Runs } from "./run.ts";
 
 /** `progress` and `interim` are the chat's /verbose and /interim choices; absent means follow `settings.json`. */
@@ -66,6 +67,7 @@ export type MessageInput = {
 	chatGuid: string;
 	/** Source message GUID or another stable key; Durable deduplicates by it. */
 	guid: string;
+	receivedAt?: number;
 	text: string;
 	sender?: string;
 	service?: string;
@@ -106,10 +108,12 @@ export async function submitMessage(
 	harness: Harness,
 	defaults: AgentDefaults,
 	input: MessageInput,
-	reply = true,
+	retry?: RetryTask,
 ) {
 	// Snapshot before awaiting: callers may reuse their input object.
-	const guid = input.guid;
+	const { guid, chatGuid } = input;
+	const now = Date.now();
+	const receivedAt = Math.min(input.receivedAt ?? now, now);
 	const content = formatInput(input);
 	if (!input.chatGuid.trim() || !guid.trim() || (!input.text.trim() && !input.attachments?.length))
 		throw new Error("Chat GUID, message GUID and content are required");
@@ -119,11 +123,39 @@ export async function submitMessage(
 		requestId: guid,
 		entry: { kind: UserEntry.kind, model: [{ role: "user", content, timestamp: Date.now() }] },
 	} as const;
-	if (!reply) return conversation.submit(log, BACKGROUND_CONTEXT);
+	if (!retry) return conversation.submit(log, BACKGROUND_CONTEXT);
 	const message = { type: "input", content, requestId: guid, whenBusy: "steer" } as const;
 	const run = activeRun((await harness.snapshot(Runs, BACKGROUND_CONTEXT))?.items, conversation.id);
 	const target = run && (await harness.conversation(run.conversationId, BACKGROUND_CONTEXT));
-	if (!target) return conversation.submit(message, BACKGROUND_CONTEXT);
+	if (!target) {
+		const id = await conversation.commit(async (tx) => {
+			const existing = await tx.submissionByRequest(conversation.id, guid);
+			if (existing) return conversation.admit(tx, message);
+			const doc = await tx.doc(ModelRetry, conversation.id);
+			const previous = await outstanding(tx, conversation.id);
+
+			const id = await conversation.admit(tx, message);
+			if (previous) {
+				// If input queues while a continuation is answering, its settlement
+				// determines whether the queued message starts a fresh retry window.
+				if (previous.continuation)
+					previous.inputs.push({ id: previous.continuation, receivedAt: previous.inputs[0].receivedAt });
+				previous.inputs.push({ id, receivedAt });
+				delete previous.continuation;
+			} else {
+				const task = await tx.createTask(
+					retry,
+					{ chatGuid },
+					{ ownership: { kind: "conversation" }, background: true },
+				);
+				doc.pending = { task, inputs: [{ id, receivedAt }] };
+			}
+			return id;
+		}, BACKGROUND_CONTEXT);
+		const submission = await harness.submission(id, BACKGROUND_CONTEXT);
+		if (!submission) throw new Error("Missing chat submission");
+		return submission;
+	}
 	// During a run, the chat has one place where work happens; its own conversation keeps the record.
 	const submission = await target.submit(message, BACKGROUND_CONTEXT);
 	await conversation.submit(log, BACKGROUND_CONTEXT);

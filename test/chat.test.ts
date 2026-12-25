@@ -2,7 +2,7 @@ import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { TranscriptContext } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type TranscriptContext } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
 	type FauxProviderHandle,
@@ -24,6 +24,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Chats } from "../src/agent/chats.ts";
 import type { SendText } from "../src/agent/deliver.ts";
 import { DirectSends } from "../src/agent/direct-send.ts";
+import { MODEL_RETRY_KIND } from "../src/agent/model-retry.ts";
 import * as modelConfig from "../src/agent/models.ts";
 import { Deliveries } from "../src/agent/replies.ts";
 import { Schedules } from "../src/agent/scheduling.ts";
@@ -66,6 +67,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	await agent.close();
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 	await rm(directory, { recursive: true, force: true });
 });
@@ -497,22 +499,211 @@ it("rejects commands, empty source IDs and disabled chats before model admission
 	expect(send).not.toHaveBeenCalled();
 });
 
-it("recovers an unsent saved answer, then preserves its sent receipt across reopen", async () => {
-	faux.setResponses([fauxAssistantMessage("saved")]);
-	const input = { chatGuid: "chat", guid: "original", text: "hello" };
+it("continues failed chats across restart without replaying tools, input or a saved reply", async () => {
+	await agent.close();
+	vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+	vi.spyOn(SettingsManager.prototype, "getRetrySettings").mockReturnValue({
+		enabled: true,
+		maxRetries: 3,
+		baseDelayMs: 0,
+		maxAgentDelayMs: 0,
+	});
+	const effect = vi.fn(async () => ({ output: [{ type: "text" as const, text: "already completed" }] }));
+	options.extensions = () => [
+		defineExtension({
+			name: "fixture",
+			tools: [
+				defineTool({
+					name: "effect",
+					description: "test",
+					parameters: Type.Object({}),
+					replay: "unsafe",
+					execute: effect,
+				}),
+			],
+		}),
+	];
+	agent = await startService(options);
+	const call = () => fauxAssistantMessage(fauxToolCall("effect", {}), { stopReason: "toolUse" });
+	const failures = () =>
+		Array.from({ length: 4 }, () =>
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "502 upstream EOF" }),
+		);
+	const retries = async () =>
+		(await agent.harness.inspect(BACKGROUND_CONTEXT)).tasks
+			.filter(({ record }) => record.kind === MODEL_RETRY_KIND)
+			.map(({ record }) => record);
+	const interval = 300_000;
+	const input = { chatGuid: "chat", guid: "original", text: "Please finish the work." };
+	const requests: TranscriptContext[] = [];
+	faux.setResponses([
+		call(),
+		...failures(),
+		...failures(),
+		(context) => {
+			requests.push(context);
+			return call();
+		},
+		fauxAssistantMessage("saved"),
+	]);
 	const first = await agent.submit(input);
-	await answered(first);
+	expect(await first.wait(BACKGROUND_CONTEXT)).toMatchObject({ status: "unanswered", reason: "model_error" });
+	expect(faux.state.callCount).toBe(5);
+	const until = Date.now() + interval;
+	await vi.waitFor(async () =>
+		expect(await retries()).toMatchObject([{ background: true, state: { status: "sleeping", until } }]),
+	);
+	await vi.advanceTimersByTimeAsync(100_000);
+	await agent.close();
+	agent = await startService(options);
+	agent.harness.resume();
+	expect((await agent.submit(input)).id).toBe(first.id);
+	await vi.advanceTimersByTimeAsync(until - Date.now() - 1);
+	expect(send).not.toHaveBeenCalled();
+	await vi.advanceTimersByTimeAsync(1);
+	await vi.waitFor(
+		async () =>
+			expect(await retries()).toMatchObject([{ state: { status: "sleeping", until: until + interval } }]),
+		{ interval: 0 },
+	);
+	expect(faux.state.callCount).toBe(9);
+	await vi.waitFor(() => expect(textCalls()).toEqual([["chat", expect.stringContaining("/stop")]]));
+	await vi.advanceTimersByTimeAsync(until + interval - Date.now());
+	await vi.waitFor(async () => expect(await retries()).toEqual([]));
+	expect(JSON.stringify(requests[0].messages)).toContain("already completed");
+	expect(requests[0].messages.filter((m) => m.role === "user" && m.content === input.text)).toHaveLength(1);
+	expect(effect).toHaveBeenCalledTimes(1);
 	await agent.close();
 	agent = await startService(options);
 	const duplicate = await agent.submit(input);
 	expect(duplicate.id).toBe(first.id);
 	await agent.deliver();
-	expect(textCalls()).toEqual([["chat", "saved"]]);
+	expect(textCalls()).toEqual([
+		["chat", expect.stringContaining("/stop")],
+		["chat", "saved"],
+	]);
 	await agent.close();
 	agent = await startService(options);
 	await agent.deliver();
-	expect(send).toHaveBeenCalledTimes(1);
-	expect(faux.state.callCount).toBe(1);
+	expect(send).toHaveBeenCalledTimes(2);
+	expect(faux.state.callCount).toBe(11);
+
+	const fail = async (guid: string, receivedAt = Date.now()) => {
+		faux.setResponses(failures());
+		const submission = await agent.submit({ ...input, guid, receivedAt });
+		expect(await submission.wait(BACKGROUND_CONTEXT)).toMatchObject({
+			status: "unanswered",
+			reason: "model_error",
+		});
+	};
+	await fail("corrected");
+	faux.setResponses([
+		(context) => {
+			requests.push(context);
+			return fauxAssistantMessage("combined");
+		},
+	]);
+	const correction = await agent.submit({ ...input, guid: "correction", text: "And this too." });
+	await answered(correction);
+	expect(JSON.stringify(requests.at(-1)?.messages)).toContain("outstanding questions");
+	await agent.deliver();
+	expect(textCalls().at(-1)).toEqual(["chat", "combined"]);
+	const afterCorrection = faux.state.callCount;
+	await vi.advanceTimersByTimeAsync(interval);
+	await vi.waitFor(async () => expect(await retries()).toEqual([]));
+	expect(faux.state.callCount).toBe(afterCorrection);
+	// A new foreground request still owns a busy chat when the old timer wakes.
+	await fail("busy");
+	// Keep this request alive across the earlier retry deadline.
+	vi.spyOn(SettingsManager.prototype, "getHttpIdleTimeoutMs").mockReturnValue(interval * 2);
+	const release = Promise.withResolvers<void>();
+	const started = Promise.withResolvers<void>();
+	faux.setResponses([
+		async () => {
+			started.resolve();
+			await release.promise;
+			return fauxAssistantMessage("both");
+		},
+	]);
+	const newer = await agent.submit({ ...input, guid: "newer", text: "Also check the status." });
+	await started.promise;
+	try {
+		await vi.advanceTimersByTimeAsync(interval);
+		await vi.waitFor(async () => expect(await retries()).toMatchObject([{ state: { status: "waiting" } }]));
+	} finally {
+		release.resolve();
+	}
+	await answered(newer);
+	await agent.deliver();
+	expect(textCalls().at(-1)).toEqual(["chat", "both"]);
+	for (const text of ["/stop", "/new"]) {
+		await fail(`before-${text}`);
+		await agent.command({ chatGuid: "chat", guid: text, text });
+		await vi.waitFor(async () => expect(await retries()).toEqual([]));
+	}
+	faux.setResponses([
+		fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 insufficient_quota" }),
+	]);
+	await (await agent.submit({ ...input, guid: "permanent" })).wait(BACKGROUND_CONTEXT);
+	await vi.advanceTimersByTimeAsync(interval * 2);
+	await vi.waitFor(async () => expect(await retries()).toEqual([]));
+	const count = send.mock.calls.length;
+	await fail("expire", Date.now() - 86_400_000 + 60_000);
+	await vi.advanceTimersByTimeAsync(60_000);
+	await vi.waitFor(() => expect(textCalls().at(-1)).toEqual(["chat", expect.stringContaining("已停止重试")]));
+	await vi.advanceTimersByTimeAsync(interval * 2);
+	expect(send.mock.calls.length).toBe(count + 1);
+	await vi.waitFor(async () => expect(await retries()).toEqual([]));
+
+	// Bytes still arrive after the parsed arguments stop advancing. Even an uncooperative
+	// provider must release the run for native retry without executing the unfinished call.
+	const source = createAssistantMessageEventStream();
+	const startedStream = Promise.withResolvers<AbortSignal>();
+	const requestsSpy = vi
+		.spyOn(options.runtime.models, "streamSimple")
+		.mockImplementationOnce((_model, _context, request) => {
+			if (!request?.signal) throw new Error("Missing cancellation signal");
+			startedStream.resolve(request.signal);
+			return source;
+		});
+	const idle = 1000;
+	vi.spyOn(SettingsManager.prototype, "getHttpIdleTimeoutMs").mockReturnValue(idle);
+	faux.setResponses([fauxAssistantMessage("recovered")]);
+	const stuck = await agent.submit({ ...input, guid: "stuck" });
+	const signal = await startedStream.promise;
+	const partial = call();
+	const tool = partial.content[0];
+	if (tool.type !== "toolCall") throw new Error("Missing fixture call");
+	source.push({ type: "toolcall_start", contentIndex: 0, partial });
+	for (const delta of ["a", "b", "c"]) {
+		await vi.advanceTimersByTimeAsync(700);
+		tool.arguments = { input: delta };
+		source.push({ type: "toolcall_delta", contentIndex: 0, delta, partial });
+	}
+	await vi.advanceTimersByTimeAsync(idle - 1);
+	expect(signal.aborted).toBe(false);
+	for (const delta of ["  ", "junk"])
+		source.push({ type: "toolcall_delta", contentIndex: 0, delta, partial });
+	await vi.advanceTimersByTimeAsync(1);
+	expect(signal.aborted).toBe(true);
+	source.push({ type: "done", reason: "toolUse", message: partial });
+	await answered(stuck);
+	expect(requestsSpy).toHaveBeenCalledTimes(2);
+	expect(effect).toHaveBeenCalledTimes(1);
+	await agent.deliver();
+	expect(textCalls().at(-1)).toEqual(["chat", "recovered"]);
+
+	const parent = new AbortController();
+	requestsSpy.mockReturnValueOnce(createAssistantMessageEventStream());
+	const wrapped = modelConfig.withModelPolicy(options.runtime.models, () => ({}));
+	const cancelled = wrapped.completeSimple(
+		faux.getModel(),
+		{ messages: [] },
+		{ timeoutMs: idle, signal: parent.signal },
+	);
+	parent.abort();
+	expect((await cancelled).stopReason).toBe("aborted");
+	expect(requestsSpy.mock.calls.at(-1)?.[2]?.signal?.aborted).toBe(true);
 });
 
 // #33 Phase 2: reread delivery settings without retrying a possibly completed rich send.
@@ -728,6 +919,22 @@ it("starts quietly and wires default coding/image tools, model defaults and work
 	expect(JSON.stringify(stream.mock.calls[0][1])).not.toContain("mutated.txt");
 	await agent.deliver();
 	expect(textCalls()).toEqual([["chat", "read complete"]]);
+	// An uncertain tool send and an identical final must share the original outcome.
+	send.mockRejectedValueOnce(new Error("ambiguous send"));
+	faux.setResponses([
+		fauxAssistantMessage(fauxToolCall("send_message", { text: "already attempted" }), {
+			stopReason: "toolUse",
+		}),
+		fauxAssistantMessage("already attempted"),
+	]);
+	const echoed = await answered(await agent.submit({ ...input, guid: "tool-echo" }));
+	await agent.deliver();
+	expect(textCalls().filter(([, text]) => text === "already attempted")).toHaveLength(1);
+	expect(
+		(await agent.harness.snapshot(Deliveries, echoed.conversationId, BACKGROUND_CONTEXT))?.answers[
+			String(echoed.answer)
+		],
+	).toBe("unknown");
 });
 
 // #33: explicit agent configuration and failed startup must not escape the host's ownership boundary.

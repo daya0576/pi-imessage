@@ -921,11 +921,12 @@ it("releases ownership on watcher failure and joins an in-flight automatic send 
 		const owned = openTransport.mock.results[1].value as ReturnType<typeof httpTransport.openHttpTransport>;
 		const reload = vi.spyOn(owned, "reload");
 		insert("reload-http", "/reload");
-		await application.messaging.poll();
-		expect(reload).toHaveBeenCalledWith({ proxy: "http://127.0.0.1:2", idleTimeoutMs: 0 });
-		expect(logs).toHaveBeenCalledWith(expect.any(String), "Agent reloaded", {
-			model: options.runtime.defaults.model,
+		// A poll already in flight can predate the inserted command.
+		const { model } = options.runtime.defaults;
+		await vi.waitFor(() => {
+			expect(logs).toHaveBeenCalledWith(expect.any(String), "Agent reloaded", { model });
 		});
+		expect(reload).toHaveBeenCalledExactlyOnceWith({ proxy: "http://127.0.0.1:2", idleTimeoutMs: 0 });
 		expect(JSON.stringify(logs.mock.calls)).not.toContain("http://127.0.0.1:2");
 		expect(getGlobalDispatcher()).not.toBe(beforeReload);
 		expect(stream).not.toHaveBeenCalled();

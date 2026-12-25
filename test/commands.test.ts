@@ -62,6 +62,9 @@ it("runs each command once by source GUID and replies without the model", async 
 	const thinking = { chatGuid: "chat", guid: "thinking", text: "/thinking high" };
 	await agent.command(thinking);
 	await agent.command(thinking);
+	expect(JSON.parse(await chatEntries()).items).toMatchObject([
+		{ kind: "imessage.command", data: { text: thinking.text, timestamp: expect.any(Number) } },
+	]);
 	await agent.command({ chatGuid: "chat", guid: "status", text: "/status" });
 	await agent.command({ chatGuid: "chat", guid: "help", text: "/help" });
 	await agent.command({ chatGuid: "chat", guid: "stop", text: "/stop" });

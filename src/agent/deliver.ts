@@ -6,6 +6,7 @@ import {
 	type EntryId,
 	type Harness,
 	type Storage,
+	ToolResultEntry,
 	UserEntry,
 } from "@earendil-works/pi-durable";
 import { finalReplyText, interimText } from "../extensions/final-text.ts";
@@ -128,7 +129,7 @@ async function deliverAnswer(
 			return { decided: decided() };
 		}
 
-		// An identical interim in this turn may already have reached Messages.
+		// An identical interim or direct tool send in this turn may already have reached Messages.
 		const sends = (await tx.doc(DirectSends)).requests;
 		let echoed: "sent" | "sending" | "unknown" | undefined;
 		let turnCursor: Cursor | undefined;
@@ -139,10 +140,18 @@ async function deliverAnswer(
 					turnCursor = undefined;
 					break;
 				}
-				if (!AssistantEntry.is(entry) || interimText(entry.model?.[0]) !== text) continue;
+				const message = entry.model?.[0];
+				const requestId =
+					ToolResultEntry.is(entry) && message?.role === "toolResult" && message.toolName === "send_message"
+						? `message:${entry.byTaskId}`
+						: AssistantEntry.is(entry) && interimText(message) === text
+							? `interim:${entry.id}`
+							: undefined;
+				if (!requestId) continue;
 				const status = sends.find(
-					(send) => send.chatGuid === target.chatGuid && send.requestId === `interim:${entry.id}`,
+					(send) => send.chatGuid === target.chatGuid && send.requestId === requestId && send.text === text,
 				)?.textStatus;
+				if (status === "retrying") return { decided: false };
 				if (status === "sent" || status === "sending" || status === "unknown") echoed = status;
 				if (echoed) break;
 			}

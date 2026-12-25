@@ -23,8 +23,7 @@ type Destination = { chatGuid: string; chat?: ConversationId; conversationId: Co
 );
 type Input = Destination & { previous?: TaskId; createdAt: number; file: boolean };
 type Checkpoint =
-	| { phase: "attempt"; file: boolean; failures: number; paced?: boolean }
-	| { phase: "record" };
+	{ phase: "attempt"; file: boolean; failures: number; paced?: boolean } | { phase: "record" };
 
 /** Resolve only the receipt named at admission. Old receipts cannot create tasks. */
 async function part(tx: Tx, input: Destination, file: boolean) {
