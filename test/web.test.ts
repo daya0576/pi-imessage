@@ -6,6 +6,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { expect, it, vi } from "vitest";
 import { Chats } from "../src/agent/chats.ts";
+import { webExtension } from "../src/extensions/web.ts";
 import { loadWorkspaceExtensions } from "../src/extensions/workspace.ts";
 import { startService } from "../src/main.ts";
 
@@ -227,6 +228,52 @@ module.exports = async ({ workingDir, config, Type, defineExtension, defineTool,
 		)?.agent(BACKGROUND_CONTEXT);
 		expect(resetAgent?.tools.map((tool) => tool.name)).not.toContain("get_search_results");
 		expect(resetAgent?.tools.map((tool) => tool.name)).not.toContain("reload_extensions");
+
+		const rawSearchTool = webExtension("paced-token", 25).tools?.find((tool) => tool.name === "web_search");
+		if (!rawSearchTool) throw new Error("Missing web_search tool");
+		const execSearch = rawSearchTool.execute as unknown as (
+			args: { query: string; count?: number },
+			api: { conversationId: number; commit: () => Promise<void> },
+			context: typeof BACKGROUND_CONTEXT,
+		) => Promise<{ output: unknown }>;
+		const noopApi = { conversationId: 1, commit: async () => undefined };
+		const callTimestamps: number[] = [];
+		let transientCount = 0;
+		fetch.mockImplementation(async (url) => {
+			callTimestamps.push(Date.now());
+			const q = new URL(String(url)).searchParams.get("q");
+			if (q === "rate-limited" && transientCount++ === 0) {
+				return new Response(
+					JSON.stringify({ error: { code: "RATE_LIMITED", detail: "Rate limit exceeded" } }),
+					{ status: 429, headers: { "content-type": "application/json", "retry-after": "0" } },
+				);
+			}
+			if (q === "quota-exhausted") {
+				return new Response(
+					JSON.stringify({
+						error: { code: "QUOTA_LIMITED", detail: "Request quota limit exceeded for plan." },
+					}),
+					{ status: 429, headers: { "content-type": "application/json" } },
+				);
+			}
+			return Response.json({
+				web: { results: [{ title: String(q), url: "https://example.test/ok", description: "ok" }] },
+			});
+		});
+		const [firstBurst, secondBurst] = await Promise.all([
+			execSearch({ query: "rate-limited" }, noopApi, BACKGROUND_CONTEXT),
+			execSearch({ query: "paced-second" }, noopApi, BACKGROUND_CONTEXT),
+		]);
+		expect(JSON.stringify(firstBurst.output)).toContain("rate-limited");
+		expect(JSON.stringify(secondBurst.output)).toContain("paced-second");
+		expect(callTimestamps).toHaveLength(3);
+		expect(callTimestamps[2] - callTimestamps[1]).toBeGreaterThanOrEqual(15);
+
+		const beforeQuotaCalls = callTimestamps.length;
+		await expect(execSearch({ query: "quota-exhausted" }, noopApi, BACKGROUND_CONTEXT)).rejects.toThrow(
+			"HTTP 429 (QUOTA_LIMITED: Request quota limit exceeded for plan.)",
+		);
+		expect(callTimestamps.length - beforeQuotaCalls).toBe(1);
 	} finally {
 		await agent?.close();
 		vi.restoreAllMocks();
