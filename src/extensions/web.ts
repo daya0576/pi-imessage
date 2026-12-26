@@ -20,6 +20,17 @@ const FETCH_CONTENT_HEADERS = {
 	"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 };
 
+async function readResponseBytes(response: Response) {
+	const chunks: Uint8Array[] = [];
+	let length = 0;
+	for await (const chunk of response.body ?? []) {
+		length += chunk.length;
+		if (length > 8 * 1024 * 1024) throw new Error("Page exceeds 8 MiB");
+		chunks.push(chunk);
+	}
+	return Buffer.concat(chunks);
+}
+
 async function fetchBounded(url: string, options: RequestInit = {}) {
 	const parsed = new URL(url);
 	if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password)
@@ -28,21 +39,79 @@ async function fetchBounded(url: string, options: RequestInit = {}) {
 	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 	const response = await fetch(parsed, { ...options, signal });
 	if (!response.ok) throw new Error(`HTTP ${response.status}`);
-	const chunks: Uint8Array[] = [];
-	let length = 0;
-	for await (const chunk of response.body ?? []) {
-		length += chunk.length;
-		if (length > 8 * 1024 * 1024) throw new Error("Page exceeds 8 MiB");
-		chunks.push(chunk);
-	}
 	return {
-		bytes: Buffer.concat(chunks),
+		bytes: await readResponseBytes(response),
 		type: response.headers.get("content-type") ?? "",
 		url: response.url || parsed.href,
 	};
 }
 
-export function webExtension(apiKey = process.env.BRAVE_API_KEY ?? process.env.BRAVE_SEARCH_API_KEY) {
+function sleepAbortable(ms: number, signal?: AbortSignal) {
+	if (ms <= 0) {
+		signal?.throwIfAborted();
+		return Promise.resolve();
+	}
+	return new Promise<void>((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(signal.reason);
+			return;
+		}
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(signal?.reason);
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+function parseBraveError(status: number, bytes: Buffer) {
+	let code: string | undefined;
+	let detail: string | undefined;
+	try {
+		const parsed = JSON.parse(bytes.toString()) as {
+			error?: { code?: unknown; detail?: unknown };
+		};
+		if (typeof parsed.error?.code === "string" && parsed.error.code.trim()) code = parsed.error.code.trim();
+		if (typeof parsed.error?.detail === "string" && parsed.error.detail.trim())
+			detail = parsed.error.detail.trim();
+	} catch {
+		// Non-JSON error body
+	}
+	const summary = [code, detail].filter(Boolean).join(": ");
+	return {
+		code,
+		message: summary ? `HTTP ${status} (${summary})` : `HTTP ${status}`,
+	};
+}
+
+export function webExtension(
+	apiKey = process.env.BRAVE_API_KEY ?? process.env.BRAVE_SEARCH_API_KEY,
+	minIntervalMs = 1100,
+) {
+	let gate = Promise.resolve();
+	let nextSearchAt = 0;
+	const runPaced = <T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> => {
+		const run = gate.then(async () => {
+			const waitMs = nextSearchAt - Date.now();
+			if (waitMs > 0) await sleepAbortable(waitMs, signal);
+			else signal?.throwIfAborted();
+			try {
+				return await fn();
+			} finally {
+				if (minIntervalMs > 0) nextSearchAt = Date.now() + minIntervalMs;
+			}
+		});
+		gate = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
+	};
+
 	return defineExtension({
 		name: "web",
 		tools: [
@@ -59,12 +128,31 @@ export function webExtension(apiKey = process.env.BRAVE_API_KEY ?? process.env.B
 					const url = new URL("https://api.search.brave.com/res/v1/web/search");
 					url.searchParams.set("q", args.query);
 					url.searchParams.set("count", String(args.count ?? 5));
-					const response = await fetchBounded(url.href, {
-						headers: { "X-Subscription-Token": apiKey },
-						redirect: "error",
-						signal: context.abortSignal,
+					const bytes = await runPaced(context.abortSignal, async () => {
+						for (let attempt = 0; ; attempt++) {
+							const timeout = AbortSignal.timeout(30000);
+							const signal = context.abortSignal ? AbortSignal.any([context.abortSignal, timeout]) : timeout;
+							const response = await fetch(url, {
+								headers: { "X-Subscription-Token": apiKey },
+								redirect: "error",
+								signal,
+							});
+							const bodyBytes = await readResponseBytes(response);
+							if (response.ok) return bodyBytes;
+							const errInfo = parseBraveError(response.status, bodyBytes);
+							if (response.status === 429 && errInfo.code !== "QUOTA_LIMITED" && attempt === 0) {
+								const retryHeader = Number(response.headers.get("retry-after"));
+								const backoffMs =
+									Number.isFinite(retryHeader) && retryHeader >= 0
+										? Math.min(5000, retryHeader * 1000)
+										: Math.max(minIntervalMs, 10);
+								await sleepAbortable(backoffMs, context.abortSignal);
+								continue;
+							}
+							throw new Error(errInfo.message);
+						}
 					});
-					const body = JSON.parse(response.bytes.toString()) as {
+					const body = JSON.parse(bytes.toString()) as {
 						web?: { results?: { title: string; url: string; description: string }[] };
 					};
 					const text = JSON.stringify(body.web?.results ?? []);
