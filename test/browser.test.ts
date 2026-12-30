@@ -65,14 +65,22 @@ it("enforces conversation-owned browser operations and preserves only owned reso
 				}),
 				fauxAssistantMessage(fauxToolCall("browser", { action: "snapshot" }), { stopReason: "toolUse" }),
 				(context) => {
-					expect(
-						JSON.stringify(context.messages.findLast((message) => message.role === "toolResult")),
-					).toContain("[ref=e1]");
+					const snapshotResult = JSON.stringify(
+						context.messages.findLast((message) => message.role === "toolResult"),
+					);
+					expect(snapshotResult).toContain("[ref=e1]");
+					expect(snapshotResult).toContain("[ref=f2e8]");
 					return fauxAssistantMessage(
 						fauxToolCall("browser", { action: "fill", ref: "e1", text: "--profile=/outside literal" }),
 						{ stopReason: "toolUse" },
 					);
 				},
+				fauxAssistantMessage(fauxToolCall("browser", { action: "click", ref: "f2e8" }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage(fauxToolCall("browser", { action: "press", key: "Enter" }), {
+					stopReason: "toolUse",
+				}),
 				fauxAssistantMessage(fauxToolCall("browser", { action: "open", profile: "/outside" }), {
 					stopReason: "toolUse",
 				}),
@@ -118,6 +126,8 @@ it("enforces conversation-owned browser operations and preserves only owned reso
 			"e1",
 			"--profile=/outside literal",
 		]);
+		expect(a.find((row) => row.argv[1] === "click")?.argv).toEqual(["-s=owned", "click", "--", "f2e8"]);
+		expect(a.find((row) => row.argv[1] === "press")?.argv).toEqual(["-s=owned", "press", "--", "Enter"]);
 		expect(a.filter((row) => row.argv[1] === "open")).toHaveLength(1);
 		const selected = await (
 			await agent.harness.conversation(first.conversationId, BACKGROUND_CONTEXT)
@@ -168,6 +178,14 @@ it("enforces conversation-owned browser operations and preserves only owned reso
 		expect(
 			(await calls(first.conversationId)).filter((row) => row.argv.includes("fixture-wait")),
 		).toHaveLength(1);
+		for (const badRef of ["css=#outside", "fe1", "f2"]) {
+			await expect(browser.run(first.conversationId, { action: "click", ref: badRef })).rejects.toThrow(
+				"Use a ref from the latest snapshot",
+			);
+		}
+		await expect(
+			browser.run(first.conversationId, { action: "press", ref: "f2e8", key: "Enter" }),
+		).rejects.toThrow("press targets the focused element; omit ref");
 		// Explicitly blocked actions never cross the subprocess boundary.
 		for (const action of ["attach", "list", "close-all", "kill-all", "state-load", "delete-data"]) {
 			await expect(

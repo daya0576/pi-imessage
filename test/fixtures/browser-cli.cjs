@@ -50,7 +50,7 @@ if (action === "open") {
 }
 if (action === "snapshot") {
 	const file = argv.find((value) => value.startsWith("--filename=")).slice("--filename=".length);
-	fs.writeFileSync(file, '- textbox "Fixture" [ref=e1]\n');
+	fs.writeFileSync(file, '- textbox "Fixture" [ref=e1]\n- button "Frame action" [ref=f2e8]\n');
 }
 if (action === "fill" && values[1] === "fixture-private-failure") {
 	console.error("fixture-private-failure must never appear in the error returned to the model");
