@@ -1,5 +1,9 @@
 # pi-imessage
 
+> [!NOTE]
+> Active development has moved to [pi-roam-imessage](https://github.com/daya0576/pi-roam-imessage), a native iMessage plugin for Pi Roam.
+> This standalone version is now in maintenance mode.
+
 A minimal, self-managing iMessage bot powered by [Pi Durable](https://github.com/earendil-works/pi/tree/main/packages/durable).
 
 <img height="420" src="docs/screenshot.png" />
